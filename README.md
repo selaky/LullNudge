@@ -1,9 +1,11 @@
 # EyeGuard
 
-屏幕右侧的小胶囊：左键开始休息，右键查看积分、重置计时、切换开机自启或退出。
+可贴在屏幕四边的小胶囊：左键单击开始休息，按住拖动调整位置，右键打开菜单。
 
 ## 日常使用
 
+- 拖动后松手，胶囊会吸附到所在屏幕工作区最近的边缘；左右竖置，上下横置，避开任务栏。位置会在下次启动时恢复。
+- 右键“重置位置”回到主屏右侧中间，并记住这个位置；不会重置计时或积分。
 - 蓝色表示工作计时；第 17～23 分钟显示金色，期间开始休息可获双倍积分；超过 23 分钟显示红色。
 - 第 17、20、23 分钟播放原来的提示音，到点后点击进入休息。
 - 前两次休息各 30 秒，第三次休息 10 分钟，基础积分分别为 10、10、50。
@@ -40,6 +42,6 @@ Invoke-WebRequest 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gn
 .\scripts\build.ps1
 ```
 
-之后直接运行 `scripts/build.ps1`。积分规则检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
+之后直接运行 `scripts/build.ps1`。积分与吸附位置检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
 
-运行错误会弹窗，并写入 `%LOCALAPPDATA%\EyeGuard\error.log`。
+位置保存在当前用户的 `HKCU\Software\EyeGuard\Position`。运行错误会弹窗，并写入 `%LOCALAPPDATA%\EyeGuard\error.log`。

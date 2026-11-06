@@ -27,8 +27,198 @@ const CLASS: *const u16 = w!("EyeGuard.Native.Window");
 const LAYOUT: u32 = WM_APP + 1;
 const CLOSE: u32 = WM_APP + 2;
 const BLUR: u32 = WM_APP + 3;
+const CANCEL_DRAG: u32 = WM_APP + 4;
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: *const u16 = w!("EyeGuard");
+const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+struct Dock {
+    edge: Edge,
+    anchor: POINT,
+    offset: u32,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            edge: Edge::Right,
+            anchor: POINT::default(),
+            offset: 5000,
+        }
+    }
+}
+
+impl Dock {
+    fn load() -> Result<Self, String> {
+        let mut data = [0u32; 4];
+        let mut bytes = size_of_val(&data) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                w!("Position"),
+                RRF_RT_REG_BINARY,
+                null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(Self::default());
+        }
+        registry_result(status)?;
+        if bytes != 16 || data[3] > 10000 {
+            return Err("保存的位置数据无效".to_owned());
+        }
+        Ok(Self {
+            edge: match data[0] {
+                0 => Edge::Left,
+                1 => Edge::Right,
+                2 => Edge::Top,
+                3 => Edge::Bottom,
+                _ => return Err("保存的吸附边缘无效".to_owned()),
+            },
+            anchor: POINT {
+                x: data[1] as i32,
+                y: data[2] as i32,
+            },
+            offset: data[3],
+        })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let mut key = null_mut();
+        registry_result(unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                0,
+                null(),
+                0,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            )
+        })?;
+        let data = [
+            self.edge as u32,
+            self.anchor.x as u32,
+            self.anchor.y as u32,
+            self.offset,
+        ];
+        let status = unsafe {
+            let status = RegSetValueExW(
+                key,
+                w!("Position"),
+                0,
+                REG_BINARY,
+                data.as_ptr().cast(),
+                size_of_val(&data) as u32,
+            );
+            RegCloseKey(key);
+            status
+        };
+        registry_result(status)
+    }
+
+    fn rect(&self, work: RECT, scale: f32) -> RECT {
+        let short = (14.0 * scale).round() as i32;
+        let long = (160.0 * scale).round() as i32;
+        let (width, height) = if self.edge.horizontal() {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let along = |start, end, size| {
+            start + (((end - start - size) as i64 * self.offset as i64 + 5000) / 10000) as i32
+        };
+        let x = match self.edge {
+            Edge::Left => work.left,
+            Edge::Right => work.right - width,
+            _ => along(work.left, work.right, width),
+        };
+        let y = match self.edge {
+            Edge::Top => work.top,
+            Edge::Bottom => work.bottom - height,
+            _ => along(work.top, work.bottom, height),
+        };
+        RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        }
+    }
+
+    fn snap(work: RECT, scale: f32, center: POINT) -> Self {
+        let edge = [
+            (Edge::Left, (center.x - work.left).abs()),
+            (Edge::Right, (center.x - work.right).abs()),
+            (Edge::Top, (center.y - work.top).abs()),
+            (Edge::Bottom, (center.y - work.bottom).abs()),
+        ]
+        .into_iter()
+        .min_by_key(|(_, distance)| *distance)
+        .unwrap()
+        .0;
+        let long = (160.0 * scale).round() as i32;
+        let (start, end, center) = if edge.horizontal() {
+            (work.left, work.right, center.x)
+        } else {
+            (work.top, work.bottom, center.y)
+        };
+        let travel = end - start - long;
+        Self {
+            edge,
+            anchor: POINT {
+                x: (work.left + work.right) / 2,
+                y: (work.top + work.bottom) / 2,
+            },
+            offset: (((center - start - long / 2).clamp(0, travel) as i64 * 10000
+                + travel as i64 / 2)
+                / travel as i64) as u32,
+        }
+    }
+}
+
+fn monitor_at(point: POINT) -> (MONITORINFO, f32) {
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        win(GetMonitorInfoW(monitor, &mut info));
+        let (mut x, mut y) = (0, 0);
+        assert_eq!(
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y),
+            0
+        );
+        (info, x as f32 / 96.0)
+    }
+}
+
+struct Drag {
+    start: POINT,
+    origin: POINT,
+    moved: bool,
+}
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -117,7 +307,7 @@ fn registry_result(status: u32) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "开机自启设置失败：{}",
+            "Windows 设置失败：{}",
             std::io::Error::from_raw_os_error(status as i32)
         ))
     }
@@ -399,6 +589,8 @@ struct App {
     shade: Option<Surface>,
     popup: Option<Surface>,
     position: POINT,
+    dock: Dock,
+    drag: Option<Drag>,
     desktop: RECT,
     scale: f32,
     session: Session,
@@ -414,26 +606,30 @@ struct App {
 impl App {
     fn layout(&mut self) {
         unsafe {
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            win(GetMonitorInfoW(monitor, &mut info));
-            let mut x = 0;
-            let mut y = 0;
-            assert_eq!(
-                GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y),
-                0
-            );
-            self.scale = x as f32 / 96.0;
-            let width = (14.0 * self.scale).round() as i32;
-            let height = (160.0 * self.scale).round() as i32;
+            let (info, scale) = monitor_at(self.dock.anchor);
+            self.scale = scale;
+            let rect = self.dock.rect(info.rcWork, scale);
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
             self.position = POINT {
-                x: info.rcWork.right - width,
-                y: info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2,
+                x: rect.left,
+                y: rect.top,
             };
             self.capsule = Surface::new(width, height, self.scale);
+            if self.dock.edge.horizontal() {
+                let mut matrix = null_mut();
+                gdip(GdipCreateMatrix2(
+                    0.0,
+                    scale,
+                    -scale,
+                    0.0,
+                    160.0 * scale,
+                    0.0,
+                    &mut matrix,
+                ));
+                gdip(GdipSetWorldTransform(self.capsule.graphics, matrix));
+                GdipDeleteMatrix(matrix);
+            }
             win(SetWindowPos(
                 self.monitor,
                 HWND_TOPMOST,
@@ -454,6 +650,23 @@ impl App {
             }
         }
         self.draw_capsule();
+    }
+
+    fn snap(&mut self) -> Result<(), String> {
+        let center = POINT {
+            x: self.position.x + self.capsule.width / 2,
+            y: self.position.y + self.capsule.height / 2,
+        };
+        let (info, scale) = monitor_at(center);
+        self.dock = Dock::snap(info.rcWork, scale, center);
+        self.layout();
+        self.dock.save()
+    }
+
+    fn reset_position(&mut self) -> Result<(), String> {
+        self.dock = Dock::default();
+        self.layout();
+        self.dock.save()
     }
 
     fn worked(&self) -> u64 {
@@ -672,7 +885,7 @@ impl App {
             .max(122.0);
         self.popup = Some(Surface::new(
             (width * self.scale).round() as i32,
-            (109.0 * self.scale).round() as i32,
+            (135.0 * self.scale).round() as i32,
             self.scale,
         ));
         let mut point = POINT::default();
@@ -723,13 +936,14 @@ impl App {
         let surface = self.popup.as_ref().unwrap();
         let width = surface.width as f32 / self.scale;
         surface.clear(0xff444444);
-        surface.rect(1.0, 1.0, width - 2.0, 107.0, 0xff2b2b2b);
+        surface.rect(1.0, 1.0, width - 2.0, 133.0, 0xff2b2b2b);
         surface.rect(1.0, 27.0, width - 2.0, 3.0, 0xff444444);
         for (index, (text, y)) in [
             (format!("当前总积分: {}", self.session.score), 1.0),
             ("重置计时".to_owned(), 30.0),
-            ("开机自启动".to_owned(), 56.0),
-            ("退出".to_owned(), 82.0),
+            ("重置位置".to_owned(), 56.0),
+            ("开机自启动".to_owned(), 82.0),
+            ("退出".to_owned(), 108.0),
         ]
         .into_iter()
         .enumerate()
@@ -760,7 +974,7 @@ impl App {
                 false,
                 RectF {
                     X: 0.0,
-                    Y: 56.0,
+                    Y: 82.0,
                     Width: 20.0,
                     Height: 26.0,
                 },
@@ -776,12 +990,8 @@ impl App {
     }
 
     fn menu_item(&self, y: f32) -> i32 {
-        if (30.0..56.0).contains(&y) {
-            1
-        } else if (56.0..82.0).contains(&y) {
-            2
-        } else if (82.0..108.0).contains(&y) {
-            3
+        if (30.0..134.0).contains(&y) {
+            ((y - 30.0) / 26.0) as i32 + 1
         } else {
             -1
         }
@@ -791,8 +1001,9 @@ impl App {
         self.hide_menu();
         match item {
             1 => self.reset(),
-            2 => set_autostart(!self.startup_enabled)?,
-            3 => return Ok(false),
+            2 => self.reset_position()?,
+            3 => set_autostart(!self.startup_enabled)?,
+            4 => return Ok(false),
             _ => unreachable!("unknown menu action"),
         }
         Ok(true)
@@ -804,13 +1015,60 @@ impl App {
         let y = ((message.lParam >> 16) as u16 as i16) as f32 / self.scale;
         match message.message {
             WM_TIMER if window == self.monitor => self.tick(),
-            LAYOUT if window == self.monitor => {
+            LAYOUT if window == self.monitor && self.drag.is_none() => {
                 self.hide_menu();
                 self.layout();
             }
             CLOSE if window == self.overlay && self.rest.is_some() => self.finish_rest(false),
             CLOSE if window == self.menu => self.hide_menu(),
-            WM_LBUTTONDOWN if window == self.monitor && self.rest.is_none() => self.begin_rest(),
+            WM_LBUTTONDOWN if window == self.monitor && self.rest.is_none() => {
+                self.hide_menu();
+                self.drag = Some(Drag {
+                    start: message.pt,
+                    origin: self.position,
+                    moved: false,
+                });
+                unsafe {
+                    SetForegroundWindow(self.monitor);
+                    SetCapture(self.monitor);
+                }
+            }
+            WM_MOUSEMOVE if window == self.monitor && self.drag.is_some() => {
+                let drag = self.drag.as_mut().unwrap();
+                let dx = message.pt.x - drag.start.x;
+                let dy = message.pt.y - drag.start.y;
+                unsafe {
+                    let dpi = GetDpiForWindow(self.monitor);
+                    drag.moved |= dx.abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
+                        || dy.abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi);
+                }
+                if drag.moved {
+                    self.position = POINT {
+                        x: drag.origin.x + dx,
+                        y: drag.origin.y + dy,
+                    };
+                    self.capsule
+                        .present(self.monitor, self.position.x, self.position.y);
+                }
+            }
+            WM_LBUTTONUP if window == self.monitor && self.drag.is_some() => {
+                let drag = self.drag.take().unwrap();
+                unsafe {
+                    win(ReleaseCapture());
+                }
+                if drag.moved {
+                    self.snap()?;
+                } else {
+                    self.begin_rest();
+                }
+            }
+            CANCEL_DRAG if window == self.monitor => {
+                if let Some(drag) = self.drag.take() {
+                    if drag.moved {
+                        self.snap()?;
+                    }
+                }
+            }
             WM_RBUTTONDOWN if window == self.monitor && self.rest.is_none() => self.show_menu()?,
             WM_LBUTTONUP if window == self.menu && self.popup.is_some() => {
                 let item = self.menu_item(y);
@@ -862,7 +1120,7 @@ impl App {
                 match message.wParam as u16 {
                     VK_ESCAPE => self.hide_menu(),
                     VK_DOWN => {
-                        self.selected = if self.selected >= 3 {
+                        self.selected = if self.selected >= 4 {
                             1
                         } else {
                             self.selected.max(0) + 1
@@ -871,7 +1129,7 @@ impl App {
                     }
                     VK_UP => {
                         self.selected = if self.selected <= 1 {
-                            3
+                            4
                         } else {
                             self.selected - 1
                         };
@@ -911,6 +1169,10 @@ unsafe extern "system" fn window_proc(
             }
             WM_KILLFOCUS => {
                 PostMessageW(window, BLUR, wparam, 0);
+                0
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(window, CANCEL_DRAG, 0, 0);
                 0
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
@@ -1026,6 +1288,8 @@ pub fn run() -> Result<(), String> {
             shade: None,
             popup: None,
             position: POINT::default(),
+            dock: Dock::load()?,
+            drag: None,
             desktop: RECT::default(),
             scale: 1.0,
             session: Session::default(),
@@ -1067,5 +1331,54 @@ pub fn run() -> Result<(), String> {
         GdiplusShutdown(gdiplus);
         CloseHandle(mutex);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_to_four_edges_and_reset() {
+        let work = RECT {
+            left: -1600,
+            top: 0,
+            right: 0,
+            bottom: 952,
+        };
+        for (edge, center, expected) in [
+            (
+                Edge::Left,
+                POINT { x: -1590, y: 476 },
+                (-1600, 396, -1586, 556),
+            ),
+            (Edge::Right, POINT { x: -10, y: 476 }, (-14, 396, 0, 556)),
+            (Edge::Top, POINT { x: -800, y: 10 }, (-880, 0, -720, 14)),
+            (
+                Edge::Bottom,
+                POINT { x: -800, y: 940 },
+                (-880, 938, -720, 952),
+            ),
+        ] {
+            let dock = Dock::snap(work, 1.0, center);
+            assert_eq!(dock.edge, edge);
+            let rect = dock.rect(work, 1.0);
+            assert_eq!((rect.left, rect.top, rect.right, rect.bottom), expected);
+        }
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 3200,
+            bottom: 1904,
+        };
+        let reset = Dock::default().rect(primary, 2.0);
+        assert_eq!(
+            (reset.left, reset.top, reset.right, reset.bottom),
+            (3172, 792, 3200, 1112)
+        );
+        let corner = Dock::snap(primary, 2.0, POINT { x: 3200, y: 0 }).rect(primary, 2.0);
+        assert!(
+            corner.left >= 0 && corner.top >= 0 && corner.right <= 3200 && corner.bottom <= 1904
+        );
     }
 }
