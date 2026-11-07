@@ -17,16 +17,19 @@
 
 右键菜单中的“开机自启动”带勾表示已开启，再点一次关闭。设置在下次登录 Windows 时生效，退出当前程序不改变这项设置。
 
+程序直接调用 Windows 自带的 WMI 注册表服务配置当前用户自启，切换后在系统侧核对结果；设置失败会弹窗说明。
+
 程序安装在 `%LOCALAPPDATA%\Programs\EyeGuard\EyeGuard.exe`，桌面是快捷方式。可以移动、重命名桌面快捷方式。
 
 换电脑时，把 `EyeGuard.exe` 放到固定文件夹运行，再从右键菜单开启自启即可。移动程序本体后，也在新位置运行并重新开启自启。
 
 ## 实现与构建
 
-Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Windows 系统 DLL。源码只依赖 `windows-sys` 提供的 Windows API 绑定。
+Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Windows 系统 DLL。源码使用微软官方的 `windows-sys` 和 `windows` API 绑定。
 
 - `src/model.rs`：原有休息轮次和积分规则。
-- `src/native.rs`：窗口、绘制、计时、提示音、自启设置。
+- `src/native.rs`：窗口、绘制、计时、提示音、位置设置。
+- `src/autostart.rs`：通过系统服务读写自启项并检查生效结果。
 - 原 Python 版归档在 Git 标签 `python-original` 中。
 
 构建工具链放在项目的 `.tools` 目录，使用 `scripts/build.ps1` 构建，输出 `release/EyeGuard.exe`。
@@ -44,7 +47,7 @@ Invoke-WebRequest 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gn
 
 之后直接运行 `scripts/build.ps1`。积分与吸附位置检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
 
-部署后，从文件资源管理器启动程序，切换右键菜单中的自启开关，并核对 Windows 启动项清单是否同步增删：
+部署后，分别从工具环境和文件资源管理器启动程序，切换右键菜单中的自启开关，并核对 Windows 启动项清单是否同步增删：
 
 ```powershell
 Get-CimInstance Win32_StartupCommand |
@@ -52,6 +55,6 @@ Get-CimInstance Win32_StartupCommand |
     Select-Object Name, Command, Location
 ```
 
-工具运行环境与 Windows 桌面可能使用不同的注册表视图；自启验证以 Windows 清单为准，并在下次登录时确认程序出现。
+在下次登录时确认程序自动出现。
 
 位置保存在当前用户的 `HKCU\Software\EyeGuard\Position`。运行错误会弹窗，并写入 `%LOCALAPPDATA%\EyeGuard\error.log`。

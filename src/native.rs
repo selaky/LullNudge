@@ -28,8 +28,6 @@ const LAYOUT: u32 = WM_APP + 1;
 const CLOSE: u32 = WM_APP + 2;
 const BLUR: u32 = WM_APP + 3;
 const CANCEL_DRAG: u32 = WM_APP + 4;
-const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_NAME: *const u16 = w!("EyeGuard");
 const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -260,48 +258,6 @@ pub fn report_error(error: &str) {
     }
 }
 
-fn autostart() -> Result<bool, String> {
-    let mut bytes = 0;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            RUN_NAME,
-            RRF_RT_REG_SZ,
-            null_mut(),
-            null_mut(),
-            &mut bytes,
-        )
-    };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
-    }
-    registry_result(status)?;
-    let mut value = vec![0u16; bytes as usize / 2];
-    registry_result(unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            RUN_NAME,
-            RRF_RT_REG_SZ,
-            null_mut(),
-            value.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    })?;
-    value.truncate(bytes as usize / 2);
-    Ok(value == launch_command()?)
-}
-
-fn launch_command() -> Result<Vec<u16>, String> {
-    Ok(wide(format!(
-        "\"{}\"",
-        std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .display()
-    )))
-}
-
 fn registry_result(status: u32) -> Result<(), String> {
     if status == ERROR_SUCCESS {
         Ok(())
@@ -311,42 +267,6 @@ fn registry_result(status: u32) -> Result<(), String> {
             std::io::Error::from_raw_os_error(status as i32)
         ))
     }
-}
-
-fn set_autostart(enabled: bool) -> Result<(), String> {
-    let mut key = null_mut();
-    registry_result(unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            0,
-            null(),
-            0,
-            KEY_SET_VALUE,
-            null(),
-            &mut key,
-            null_mut(),
-        )
-    })?;
-    let result = if enabled {
-        let command = launch_command()?;
-        unsafe {
-            RegSetValueExW(
-                key,
-                RUN_NAME,
-                0,
-                REG_SZ,
-                command.as_ptr().cast(),
-                (command.len() * 2) as u32,
-            )
-        }
-    } else {
-        unsafe { RegDeleteValueW(key, RUN_NAME) }
-    };
-    unsafe {
-        RegCloseKey(key);
-    }
-    registry_result(result)
 }
 
 struct Surface {
@@ -877,7 +797,11 @@ impl App {
     }
 
     fn show_menu(&mut self) -> Result<(), String> {
-        self.startup_enabled = autostart()?;
+        let mut point = POINT::default();
+        unsafe {
+            win(GetCursorPos(&mut point));
+        }
+        self.startup_enabled = crate::autostart::enabled()?;
         self.selected = -1;
         let width = self
             .capsule
@@ -888,9 +812,7 @@ impl App {
             (135.0 * self.scale).round() as i32,
             self.scale,
         ));
-        let mut point = POINT::default();
         unsafe {
-            win(GetCursorPos(&mut point));
             let mut monitor = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -1002,7 +924,7 @@ impl App {
         match item {
             1 => self.reset(),
             2 => self.reset_position()?,
-            3 => set_autostart(!self.startup_enabled)?,
+            3 => crate::autostart::set_enabled(!self.startup_enabled)?,
             4 => return Ok(false),
             _ => unreachable!("unknown menu action"),
         }
