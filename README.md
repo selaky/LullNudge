@@ -44,4 +44,14 @@ Invoke-WebRequest 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gn
 
 之后直接运行 `scripts/build.ps1`。积分与吸附位置检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
 
+部署后，从文件资源管理器启动程序，切换右键菜单中的自启开关，并核对 Windows 启动项清单是否同步增删：
+
+```powershell
+Get-CimInstance Win32_StartupCommand |
+    Where-Object Name -eq 'EyeGuard' |
+    Select-Object Name, Command, Location
+```
+
+工具运行环境与 Windows 桌面可能使用不同的注册表视图；自启验证以 Windows 清单为准，并在下次登录时确认程序出现。
+
 位置保存在当前用户的 `HKCU\Software\EyeGuard\Position`。运行错误会弹窗，并写入 `%LOCALAPPDATA%\EyeGuard\error.log`。
