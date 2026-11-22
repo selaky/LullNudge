@@ -32,7 +32,9 @@ Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Window
 - `src/autostart.rs`：通过系统服务读写自启项并检查生效结果。
 - 原 Python 版归档在 Git 标签 `python-original` 中。
 
-构建工具链放在项目的 `.tools` 目录，使用 `scripts/build.ps1` 构建，输出 `release/EyeGuard.exe`。
+构建工具链放在项目的 `.tools` 目录，使用 `scripts/build.ps1` 构建，输出 `release/EyeGuard.exe`。构建还需将 GNU `windres`（随 MinGW-w64 或 w64devkit 提供）加入 `PATH`。
+
+`assets/eyeguard.ico` 在构建时嵌入 EXE，供文件资源管理器和程序窗口使用；发布时无需携带 `assets` 目录。更换图标后重新构建即可。
 
 首次克隆后，在项目根目录的 PowerShell 中准备工具链并构建：
 

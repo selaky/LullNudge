@@ -1171,9 +1171,16 @@ pub fn run() -> Result<(), String> {
             },
             null_mut(),
         ));
+        let icon = LoadIconW(GetModuleHandleW(null()), 1 as *const u16);
+        assert!(
+            !icon.is_null(),
+            "LoadIconW: {}",
+            std::io::Error::last_os_error()
+        );
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(null()),
+            hIcon: icon,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
@@ -1259,6 +1266,24 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_icon_loads_at_all_supplied_sizes() {
+        unsafe {
+            for size in [16, 24, 32, 48, 64, 128, 256] {
+                let icon = LoadImageW(
+                    GetModuleHandleW(null()),
+                    1 as *const u16,
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    0,
+                );
+                assert!(!icon.is_null(), "Cannot load {size}px application icon");
+                win(DestroyIcon(icon));
+            }
+        }
+    }
 
     #[test]
     fn dock_to_four_edges_and_reset() {
