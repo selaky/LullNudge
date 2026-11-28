@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod anim;
+mod audio;
 mod autostart;
 mod model;
 mod native;
