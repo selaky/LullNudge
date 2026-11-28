@@ -352,6 +352,7 @@ impl Surface {
             let mut graphics = null_mut();
             gdip(GdipGetImageGraphicsContext(image.cast(), &mut graphics));
             gdip(GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias));
+            gdip(GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf));
             gdip(GdipSetTextRenderingHint(
                 graphics,
                 TextRenderingHintAntiAliasGridFit,
@@ -801,6 +802,9 @@ impl App {
     fn set_timer_rate(&mut self, high: bool) {
         if self.high_fps != high {
             self.high_fps = high;
+            if high {
+                self.last_frame_tick = now();
+            }
             unsafe {
                 assert_ne!(
                     SetTimer(self.monitor, 1, if high { 25 } else { 1000 }, None),
@@ -811,6 +815,9 @@ impl App {
     }
 
     fn layout(&mut self) {
+        self.hovered = false;
+        self.anim.clear_hover();
+        self.set_hud_visible(false);
         unsafe {
             let (info, scale) = monitor_at(self.dock.anchor);
             self.scale = scale;
@@ -942,7 +949,7 @@ impl App {
     }
 
     fn worked(&self) -> u64 {
-        (now() - self.started) / 10_000_000
+        now().saturating_sub(self.started) / 10_000_000
     }
 
     fn reset(&mut self) {
@@ -1593,6 +1600,7 @@ impl App {
     fn begin_rest(&mut self) {
         self.hide_menu();
         self.hovered = false;
+        self.anim.clear_hover();
         self.set_hud_visible(false);
         self.set_aura_visible(false);
         self.overlay_fade_out = None;
@@ -1628,7 +1636,7 @@ impl App {
     fn draw_overlay(&self) {
         let (rest, start) = self.rest.as_ref().unwrap();
         let surface = self.shade.as_ref().unwrap();
-        let elapsed_f = (now() - start) as f32 / 10_000_000.0;
+        let elapsed_f = now().saturating_sub(*start) as f32 / 10_000_000.0;
         let remaining = rest.duration.saturating_sub(elapsed_f as u64);
         let progress = (1.0 - elapsed_f / rest.duration.max(1) as f32).clamp(0.0, 1.0);
         let width = surface.width as f32 / surface.scale;
@@ -1797,7 +1805,7 @@ impl App {
             if self.overlay_alpha < 1.0 {
                 self.overlay_alpha = (self.overlay_alpha + dt / 0.24).min(1.0);
             }
-            if tick_now - start >= rest.duration * 10_000_000 {
+            if tick_now.saturating_sub(*start) >= rest.duration * 10_000_000 {
                 self.finish_rest(true);
             } else {
                 self.draw_overlay();
@@ -1834,6 +1842,7 @@ impl App {
             win(GetCursorPos(&mut point));
         }
         self.hovered = false;
+        self.anim.clear_hover();
         self.set_hud_visible(false);
         self.startup_enabled = crate::autostart::enabled()?;
         self.refresh_audio_state(true);
@@ -2133,6 +2142,7 @@ impl App {
             WM_LBUTTONDOWN if window == self.monitor && self.rest.is_none() => {
                 self.hide_menu();
                 self.hovered = false;
+                self.anim.clear_hover();
                 self.set_hud_visible(false);
                 self.drag = Some(Drag {
                     start: message.pt,
@@ -2166,7 +2176,12 @@ impl App {
                         .present(self.monitor, self.position.x, self.position.y);
                 }
             }
-            WM_MOUSEMOVE if window == self.monitor && self.drag.is_none() && self.rest.is_none() => {
+            WM_MOUSEMOVE
+                if window == self.monitor
+                    && self.drag.is_none()
+                    && self.rest.is_none()
+                    && self.popup.is_none() =>
+            {
                 unsafe {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                     TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -2192,7 +2207,9 @@ impl App {
             WM_LBUTTONUP if window == self.monitor && self.drag.is_some() => {
                 let drag = self.drag.take().unwrap();
                 unsafe {
-                    win(ReleaseCapture());
+                    if GetCapture() == self.monitor {
+                        ReleaseCapture();
+                    }
                 }
                 if drag.moved {
                     self.snap()?;
@@ -2207,7 +2224,11 @@ impl App {
                     }
                 }
             }
-            WM_RBUTTONDOWN if window == self.monitor && self.rest.is_none() => self.show_menu()?,
+            WM_RBUTTONDOWN
+                if window == self.monitor && self.rest.is_none() && self.drag.is_none() =>
+            {
+                self.show_menu()?
+            }
             WM_LBUTTONUP if window == self.menu && self.popup.is_some() => {
                 let seg = self.menu_segment(x, y);
                 if seg >= 0 {
@@ -2669,6 +2690,86 @@ mod tests {
             );
             gdip(GdipFlush(surface.graphics, FlushIntentionSync));
             drop(surface);
+
+            // Verify capsule renders non-zero alpha on its outermost docked-edge pixels across DPI scales
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                let w = (14.0 * scale).round() as i32;
+                let h = (160.0 * scale).round() as i32;
+                let surface = Surface::new(w, h, scale);
+                surface.clear(0);
+                let path = surface.rounded_path(0.5, 0.5, 13.0, 159.0, 6.5);
+                gdip(GdipSetClipPath(surface.graphics, path, CombineModeReplace));
+                surface.fill_linear_gradient_rect(
+                    0.0,
+                    0.0,
+                    14.0,
+                    160.0,
+                    PointF { X: 0.0, Y: 0.0 },
+                    PointF { X: 14.0, Y: 160.0 },
+                    &[0x7611131a, 0x5c1a1e28],
+                    &[0.0, 1.0],
+                );
+                gdip(GdipResetClip(surface.graphics));
+                let mut pen = null_mut();
+                gdip(GdipCreatePen1(0x3cffffff, 1.0, UnitPixel, &mut pen));
+                gdip(GdipDrawPath(surface.graphics, pen, path));
+                GdipDeletePen(pen);
+                GdipDeletePath(path);
+                gdip(GdipFlush(surface.graphics, FlushIntentionSync));
+                let mut left_px = 0u32;
+                let mut right_px = 0u32;
+                gdip(GdipBitmapGetPixel(surface.image, 0, h / 2, &mut left_px));
+                gdip(GdipBitmapGetPixel(surface.image, w - 1, h / 2, &mut right_px));
+                assert!(
+                    (left_px >> 24) > 0 && (right_px >> 24) > 0,
+                    "Vertical edge pixels must be hit-testable at scale={scale}: left=0x{left_px:08x}, right=0x{right_px:08x}"
+                );
+                drop(surface);
+
+                // Horizontal dock (Top/Bottom) rotated transform
+                let surface = Surface::new(h, w, scale);
+                let mut matrix = null_mut();
+                gdip(GdipCreateMatrix2(
+                    0.0,
+                    scale,
+                    -scale,
+                    0.0,
+                    160.0 * scale,
+                    0.0,
+                    &mut matrix,
+                ));
+                gdip(GdipSetWorldTransform(surface.graphics, matrix));
+                GdipDeleteMatrix(matrix);
+                surface.clear(0);
+                let path = surface.rounded_path(0.5, 0.5, 13.0, 159.0, 6.5);
+                gdip(GdipSetClipPath(surface.graphics, path, CombineModeReplace));
+                surface.fill_linear_gradient_rect(
+                    0.0,
+                    0.0,
+                    14.0,
+                    160.0,
+                    PointF { X: 0.0, Y: 0.0 },
+                    PointF { X: 14.0, Y: 160.0 },
+                    &[0x7611131a, 0x5c1a1e28],
+                    &[0.0, 1.0],
+                );
+                gdip(GdipResetClip(surface.graphics));
+                let mut pen = null_mut();
+                gdip(GdipCreatePen1(0x3cffffff, 1.0, UnitPixel, &mut pen));
+                gdip(GdipDrawPath(surface.graphics, pen, path));
+                GdipDeletePen(pen);
+                GdipDeletePath(path);
+                gdip(GdipFlush(surface.graphics, FlushIntentionSync));
+                let mut top_px = 0u32;
+                let mut bottom_px = 0u32;
+                gdip(GdipBitmapGetPixel(surface.image, h / 2, 0, &mut top_px));
+                gdip(GdipBitmapGetPixel(surface.image, h / 2, w - 1, &mut bottom_px));
+                assert!(
+                    (top_px >> 24) > 0 && (bottom_px >> 24) > 0,
+                    "Horizontal edge pixels must be hit-testable at scale={scale}: top=0x{top_px:08x}, bottom=0x{bottom_px:08x}"
+                );
+                drop(surface);
+            }
 
             GdiplusShutdown(token);
         }

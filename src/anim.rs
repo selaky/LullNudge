@@ -272,8 +272,10 @@ pub struct Animator {
     patrol_t: f32,
     patrol_duration: f32,
     patrol_cooldown: f32,
-    // Smoothly damped base lean-out so transitions never snap
+    // Smoothly damped base lean-out and peek offsets so transitions never snap
     base_inward: f32,
+    peek_inward: f32,
+    peek_along: f32,
     // Hover state
     hover_t: f32,
     // Simple deterministic RNG for embers & patrol targets
@@ -307,6 +309,8 @@ impl Animator {
             patrol_duration: 1.0,
             patrol_cooldown: 4.0,
             base_inward: 0.0,
+            peek_inward: 0.0,
+            peek_along: 0.0,
             hover_t: 0.0,
             rng: 0x5EED_CAFE,
         }
@@ -330,6 +334,12 @@ impl Animator {
         self.patrol_t = 1.0;
         self.patrol_cooldown = 4.0;
         self.base_inward = 0.0;
+        self.peek_inward = 0.0;
+        self.peek_along = 0.0;
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.hover_t = 0.0;
     }
 
     pub fn clear_patrol(&mut self) {
@@ -406,6 +416,8 @@ impl Animator {
             || !self.ripples.is_empty()
             || !self.embers.is_empty()
             || self.base_inward > 0.05
+            || self.peek_inward > 0.05
+            || self.peek_along.abs() > 0.05
             || self.patrol_current.abs() > 0.05
     }
 
@@ -464,31 +476,37 @@ impl Animator {
             self.hover_t -= hover_speed * dt;
         }
 
-        // Base inward lean-out by phase
-        let target_base_inward = if dragging {
-            0.0
-        } else {
-            match phase {
+        // Base inward lean-out by phase.
+        // Freeze position completely while actively hovered so the capsule never drifts out from under the cursor.
+        if dragging {
+            let lerp_rate = 1.0 - (-dt * 6.0).exp();
+            self.base_inward += (0.0 - self.base_inward) * lerp_rate;
+        } else if !hovered {
+            let target_base_inward = match phase {
                 WorkPhase::Work | WorkPhase::Golden | WorkPhase::Overdue1 => 0.0,
                 WorkPhase::Overdue2 => {
                     let base = if silent { 8.0 } else { 5.5 };
-                    let bob = (self.clock * TAU / 2.6).sin() * 2.0;
+                    let bob = if cursor_near {
+                        0.0
+                    } else {
+                        (self.clock * TAU / 2.6).sin() * 2.0
+                    };
                     base + bob
                 }
                 WorkPhase::Overdue3 => {
                     // Bold unmistakable presence: floats noticeably inward & gently bobs
                     let base = if silent { 16.0 } else { 12.0 } + insistence * 12.0;
-                    let bob = if cursor_near || hovered {
+                    let bob = if cursor_near {
                         0.0
                     } else {
                         (self.clock * TAU / 1.85).sin() * (3.0 + insistence * 2.5)
                     };
                     base + bob
                 }
-            }
-        };
-        let lerp_rate = 1.0 - (-dt * 6.0).exp();
-        self.base_inward += (target_base_inward - self.base_inward) * lerp_rate;
+            };
+            let lerp_rate = 1.0 - (-dt * 6.0).exp();
+            self.base_inward += (target_base_inward - self.base_inward) * lerp_rate;
+        }
 
         // Periodic overdue nudges (peek + ripple + shimmer)
         if !dragging && !hovered {
@@ -591,7 +609,7 @@ impl Animator {
                     }
                 }
             }
-        } else if !dragging && self.patrol_current.abs() > 0.05 {
+        } else if !dragging && !hovered && self.patrol_current.abs() > 0.05 {
             // Smoothly glide back to home anchor when leaving Overdue3
             self.patrol_current *= (-dt * 5.0).exp();
             if self.patrol_current.abs() <= 0.05 {
@@ -599,25 +617,46 @@ impl Animator {
             }
         }
 
-        // Advance active peek
-        let (peek_inward, peek_along) = if let Some(mut p) = self.peek {
-            p.age += dt;
-            if p.age >= p.duration {
+        // Advance active peek (smoothly damped; frozen while hovered so the capsule never escapes the cursor)
+        if dragging {
+            self.peek = None;
+            self.peek_inward = 0.0;
+            self.peek_along = 0.0;
+        } else if hovered {
+            // If a milestone just queued a fresh peek while the user is already hovering, drop the
+            // displacement (ripples & shimmer still play) and hold any in-flight peek steady.
+            if self.peek.is_some_and(|p| p.age == 0.0) {
                 self.peek = None;
-                (0.0, 0.0)
-            } else {
-                let sample = p.sample();
-                self.peek = Some(p);
-                if cursor_near || hovered {
-                    // Gently hold still horizontally/vertically if user reaches to click
-                    (sample.0 * 0.55, 0.0)
-                } else {
-                    sample
-                }
             }
         } else {
-            (0.0, 0.0)
-        };
+            let (target_inward, target_along) = if let Some(mut p) = self.peek {
+                p.age += dt;
+                if p.age >= p.duration {
+                    self.peek = None;
+                    (0.0, 0.0)
+                } else {
+                    let sample = p.sample();
+                    self.peek = Some(p);
+                    if cursor_near {
+                        (sample.0 * 0.55, 0.0)
+                    } else {
+                        sample
+                    }
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let follow = 1.0 - (-dt * 14.0).exp();
+            self.peek_inward += (target_inward - self.peek_inward) * follow;
+            self.peek_along += (target_along - self.peek_along) * follow;
+            if self.peek.is_none() && self.peek_inward.abs() <= 0.05 {
+                self.peek_inward = 0.0;
+            }
+            if self.peek.is_none() && self.peek_along.abs() <= 0.05 {
+                self.peek_along = 0.0;
+            }
+        }
+        let (peek_inward, peek_along) = (self.peek_inward, self.peek_along);
 
         // Advance liquid shimmer
         let shimmer = if let Some(mut s) = self.shimmer {
@@ -722,7 +761,7 @@ impl Animator {
         let capsule_inward = if dragging {
             0.0
         } else {
-            self.base_inward + peek_inward + hover_boost * 2.5
+            self.base_inward + peek_inward
         };
         let capsule_along = if dragging {
             0.0
@@ -928,5 +967,63 @@ mod tests {
         let before = anim.step(0.05, 3000, EffectiveMode::SilentVisual, false, true, false, -180.0, 180.0);
         let after = anim.step(0.05, 3000, EffectiveMode::SilentVisual, false, true, false, -180.0, 180.0);
         assert!((after.capsule_along - before.capsule_along).abs() < 0.001);
+    }
+
+    #[test]
+    fn hover_keeps_docked_capsule_anchored_at_edge_and_steadies_overdue2() {
+        // Hovering in Work / Golden / Overdue1 must never shift the capsule off the screen edge,
+        // otherwise a cursor resting on the outermost screen pixels loses hit-test and flickers the HUD.
+        for worked in [300u64, 1080, 1500] {
+            let mut anim = Animator::new();
+            let mut last_hover_t = 0.0f32;
+            for _ in 0..20 {
+                let frame = anim.step(0.025, worked, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+                assert_eq!(frame.capsule_inward, 0.0);
+                last_hover_t = frame.hover_t;
+            }
+            assert!((last_hover_t - 1.0).abs() < 0.001);
+        }
+
+        // Hovering in Overdue2 pauses bobbing and holds capsule steady under the cursor.
+        let mut anim = Animator::new();
+        for _ in 0..60 {
+            anim.step(0.05, 2000, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        }
+        let locked = anim.step(0.05, 2000, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+        for _ in 0..30 {
+            let next = anim.step(0.05, 2000, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+            assert_eq!(next.capsule_inward, locked.capsule_inward);
+            assert_eq!(next.capsule_along, locked.capsule_along);
+        }
+
+        // Triggering a milestone while hovered plays ripples/shimmer without moving the capsule off the edge.
+        let mut anim = Animator::new();
+        anim.step(0.05, 1019, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+        anim.trigger_milestone(0, EffectiveMode::SilentVisual);
+        assert!(!anim.ripples().is_empty());
+        for _ in 0..20 {
+            let f = anim.step(0.05, 1020, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+            assert_eq!(f.capsule_inward, 0.0);
+            assert_eq!(f.capsule_along, 0.0);
+        }
+
+        // Hovering mid-peek freezes position while hovered and resumes cleanly once unhovered.
+        let mut anim = Animator::new();
+        anim.trigger_milestone(1, EffectiveMode::SilentVisual);
+        for _ in 0..8 {
+            anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+        }
+        let frozen = anim.step(0.05, 1200, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+        assert!(frozen.capsule_inward > 0.0);
+        for _ in 0..20 {
+            let f = anim.step(0.05, 1200, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+            assert_eq!(f.capsule_inward, frozen.capsule_inward);
+            assert_eq!(f.capsule_along, frozen.capsule_along);
+        }
+        for _ in 0..100 {
+            anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+        }
+        let returned = anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+        assert_eq!(returned.capsule_inward, 0.0);
     }
 }
