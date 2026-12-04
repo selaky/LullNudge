@@ -1,5 +1,9 @@
 use crate::{
-    anim::{Animator, Palette, VisualFrame, WorkPhase, ease_out_cubic},
+    anim::{
+        Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
+        MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL,
+        MILESTONE_OVERDUE, Palette, VisualFrame, WorkPhase, ease_out_cubic,
+    },
     audio::{EffectiveMode, ReminderMode},
     model::{BONUS, LIMIT, Rest, Session, WORK},
 };
@@ -38,6 +42,7 @@ const AURA_DEPTH: f32 = 196.0;
 const HUD_W: f32 = 160.0;
 const HUD_H: f32 = 82.0;
 const HUD_PAD: f32 = 10.0;
+const SOUND_REST_DONE: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
@@ -1194,6 +1199,36 @@ impl App {
                 );
             }
 
+            // Shrinking inner energy rail during the final 60s of Golden (mirrors outer fuse)
+            if frame.golden_fuse_alpha > 0.01 {
+                let fa = frame.golden_fuse_alpha.clamp(0.0, 1.0);
+                let rail_h = 148.0 * frame.golden_fuse_ratio;
+                if rail_h > 3.0 {
+                    let rail_top = 154.0 - rail_h;
+                    surface.fill_linear_gradient_rect(
+                        10.6,
+                        rail_top,
+                        1.8,
+                        rail_h,
+                        PointF { X: 10.6, Y: rail_top },
+                        PointF { X: 10.6, Y: 154.0 },
+                        &[
+                            p.meniscus.argb(0.92 * fa),
+                            p.top.argb(0.62 * fa),
+                            p.top.argb(0.16 * fa),
+                        ],
+                        &[0.0, 0.25, 1.0],
+                    );
+                    surface.ellipse(
+                        10.1,
+                        rail_top - 1.4,
+                        2.8,
+                        2.8,
+                        p.meniscus.argb(0.96 * fa),
+                    );
+                }
+            }
+
             gdip(GdipResetClip(surface.graphics));
 
             // Hairline luminous glass rim
@@ -1304,6 +1339,132 @@ impl App {
             }
         }
 
+        // 1b. Shrinking Golden Fuse Edge Ribbon (final 60s of double-points window)
+        if frame.golden_fuse_alpha > 0.01 {
+            let fa = frame.golden_fuse_alpha.clamp(0.0, 1.15);
+            let strip_len = if horiz { strip_w } else { strip_h };
+            let (cap_ex, cap_ey) = self.edge_to_aura(0.0, frame.capsule_along);
+            let center_al = if horiz { cap_ex } else { cap_ey };
+            let max_half = (strip_len * 0.44).min(420.0).max(96.0);
+            let min_half = 76.0;
+            let half = min_half + (max_half - min_half) * frame.golden_fuse_ratio;
+            let start_al = (center_al - half).max(4.0);
+            let end_al = (center_al + half).min(strip_len - 4.0);
+            let span = end_al - start_al;
+            if span > 8.0 {
+                let pulse = (0.74 + 0.26 * frame.glow_level.clamp(0.0, 1.3)).min(1.16);
+                let bloom_in = (24.0 + 14.0 * frame.finale_urgency) * pulse;
+                let bloom_al = half * 1.06;
+                let (brx, bry) = if horiz {
+                    (bloom_al, bloom_in)
+                } else {
+                    (bloom_in, bloom_al)
+                };
+                let (bcx, bcy) = self.edge_to_aura(2.0, frame.capsule_along);
+                surface.radial_glow(
+                    bcx,
+                    bcy,
+                    brx,
+                    bry,
+                    frame.palette.glow,
+                    (0.28 * fa * pulse).min(0.42),
+                );
+
+                let thick = 2.8 + 0.8 * frame.finale_urgency;
+                let edge_a = (0.76 * fa * pulse).min(0.92);
+                let core_a = (0.94 * fa * pulse).min(0.98);
+                let colors = [
+                    frame.palette.glow.argb(0.0),
+                    frame.palette.top.argb(edge_a),
+                    frame.palette.meniscus.argb(core_a),
+                    frame.palette.top.argb(edge_a),
+                    frame.palette.glow.argb(0.0),
+                ];
+                let positions = [0.0f32, 0.06, 0.5, 0.94, 1.0];
+                match self.dock.edge {
+                    Edge::Left => surface.fill_linear_gradient_rect(
+                        0.0,
+                        start_al,
+                        thick,
+                        span,
+                        PointF { X: 0.0, Y: start_al },
+                        PointF { X: 0.0, Y: end_al },
+                        &colors,
+                        &positions,
+                    ),
+                    Edge::Right => surface.fill_linear_gradient_rect(
+                        strip_w - thick,
+                        start_al,
+                        thick,
+                        span,
+                        PointF {
+                            X: strip_w - thick,
+                            Y: start_al,
+                        },
+                        PointF {
+                            X: strip_w - thick,
+                            Y: end_al,
+                        },
+                        &colors,
+                        &positions,
+                    ),
+                    Edge::Top => surface.fill_linear_gradient_rect(
+                        start_al,
+                        0.0,
+                        span,
+                        thick,
+                        PointF { X: start_al, Y: 0.0 },
+                        PointF { X: end_al, Y: 0.0 },
+                        &colors,
+                        &positions,
+                    ),
+                    Edge::Bottom => surface.fill_linear_gradient_rect(
+                        start_al,
+                        strip_h - thick,
+                        span,
+                        thick,
+                        PointF {
+                            X: start_al,
+                            Y: strip_h - thick,
+                        },
+                        PointF {
+                            X: end_al,
+                            Y: strip_h - thick,
+                        },
+                        &colors,
+                        &positions,
+                    ),
+                }
+
+                // Luminous burning-tip beads sliding inward along the docked edge
+                let tip_alpha = (0.86 * fa * pulse).min(0.96);
+                let tip_glow_r = 12.0 + 4.0 * frame.finale_urgency;
+                for tip_al in [start_al, end_al] {
+                    let (tx, ty) = match self.dock.edge {
+                        Edge::Left => (2.5, tip_al),
+                        Edge::Right => (strip_w - 2.5, tip_al),
+                        Edge::Top => (tip_al, 2.5),
+                        Edge::Bottom => (tip_al, strip_h - 2.5),
+                    };
+                    surface.radial_glow(
+                        tx,
+                        ty,
+                        tip_glow_r,
+                        tip_glow_r,
+                        frame.palette.glow,
+                        tip_alpha * 0.62,
+                    );
+                    surface.ellipse(
+                        tx - 2.2,
+                        ty - 2.2,
+                        4.4,
+                        4.4,
+                        frame.palette.meniscus.argb(tip_alpha),
+                    );
+                }
+            }
+        }
+
         // 2. Ambient Edge Ripples (silky expanding radial glow + luminous wavefront)
         for ripple in self.anim.ripples() {
             let alpha = ripple.alpha();
@@ -1355,7 +1516,7 @@ impl App {
             surface.radial_glow(cx, cy, irx, iry, frame.palette.top, (0.44 * g).min(0.68));
         }
 
-        // 4. Drifting Luminous Embers (Overdue2 & Overdue3)
+        // 4. Drifting Luminous Embers (Golden final 30s & Overdue2/Overdue3)
         for ember in self.anim.embers() {
             let a = ember.alpha();
             if a <= 0.01 {
@@ -1369,7 +1530,7 @@ impl App {
                 ey - core_r,
                 core_r * 2.0,
                 core_r * 2.0,
-                Palette::RED.meniscus.argb((a * 0.95).min(0.95)),
+                ember.core_color.argb((a * 0.95).min(0.95)),
             );
         }
 
@@ -1473,7 +1634,14 @@ impl App {
         // Row 2: Colored dot + phase status
         let status = match frame.phase {
             WorkPhase::Work => "专注中".to_owned(),
-            WorkPhase::Golden => "金色双倍 · 2×".to_owned(),
+            WorkPhase::Golden => {
+                let rem = LIMIT.saturating_sub(frame.worked);
+                if rem <= 60 {
+                    format!("即将结束 · {:02}:{:02}", rem / 60, rem % 60)
+                } else {
+                    format!("双倍 · 剩 {:02}:{:02}", rem / 60, rem % 60)
+                }
+            }
             WorkPhase::Overdue1 | WorkPhase::Overdue2 | WorkPhase::Overdue3 => {
                 let over = frame.worked.saturating_sub(LIMIT);
                 format!("已超时 +{:02}:{:02}", over / 60, over % 60)
@@ -1627,7 +1795,7 @@ impl App {
         if natural {
             self.refresh_audio_state(true);
             if self.effective_mode() == EffectiveMode::Sound {
-                self.sound.send(3).unwrap();
+                self.sound.send(SOUND_REST_DONE).unwrap();
             }
         }
         self.update_timer_cadence();
@@ -1814,7 +1982,13 @@ impl App {
         } else {
             self.refresh_audio_state(false);
             let worked = self.worked();
-            for (index, threshold) in [WORK - BONUS, WORK, LIMIT].into_iter().enumerate() {
+            for (index, threshold) in [
+                (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
+                (MILESTONE_OPTIMAL, WORK),
+                (MILESTONE_GOLDEN_LAST_MIN, GOLDEN_FINALE_START),
+                (MILESTONE_GOLDEN_LAST_30S, GOLDEN_FINAL_30_START),
+                (MILESTONE_OVERDUE, LIMIT),
+            ] {
                 if self.previous_work < threshold && worked >= threshold {
                     self.refresh_audio_state(true);
                     let mode = self.effective_mode();
@@ -2481,9 +2655,11 @@ pub fn run() -> Result<(), String> {
         let menu = window(w!("EyeGuard — 菜单"), monitor, !cfg!(debug_assertions), false);
         let (sound, receiver) = mpsc::channel::<usize>();
         std::thread::spawn(move || {
-            let tones: [&[(u32, u32)]; 4] = [
+            let tones: [&[(u32, u32)]; 6] = [
                 &[(880, 150)],
                 &[(880, 100), (1100, 100)],
+                &[(1047, 85), (1319, 85), (1568, 120)],
+                &[(1319, 75), (1568, 100)],
                 &[(440, 300)],
                 &[(1000, 400)],
             ];
@@ -2671,6 +2847,22 @@ mod tests {
             );
             surface.radial_glow(80.0, 90.0, 60.0, 90.0, Palette::GOLD.glow, 0.6);
             surface.radial_glow(80.0, 90.0, 10.0, 10.0, Palette::RED.glow, 0.8);
+            surface.fill_linear_gradient_rect(
+                216.0,
+                20.0,
+                3.2,
+                200.0,
+                PointF { X: 216.0, Y: 20.0 },
+                PointF { X: 216.0, Y: 220.0 },
+                &[
+                    Palette::AMBER.glow.argb(0.0),
+                    Palette::AMBER.top.argb(0.8),
+                    Palette::AMBER.meniscus.argb(0.95),
+                    Palette::AMBER.top.argb(0.8),
+                    Palette::AMBER.glow.argb(0.0),
+                ],
+                &[0.0, 0.06, 0.5, 0.94, 1.0],
+            );
             surface.stroke_ellipse(80.0, 90.0, 50.0, 75.0, Palette::RED.glow.argb(0.5), 2.2);
             surface.draw_arc(20.0, 20.0, 100.0, 100.0, -90.0, 240.0, Palette::GOLD.top.argb(0.8), 3.0);
             surface.line(12.0, 140.0, 18.0, 146.0, 0xff72d8ff, 1.6);

@@ -5,6 +5,17 @@ use std::f32::consts::TAU;
 pub const OVERDUE_STAGE2: u64 = 30 * 60;
 pub const OVERDUE_STAGE3: u64 = 40 * 60;
 
+pub const GOLDEN_FINALE_SECS: u64 = 60;
+pub const GOLDEN_FINAL_30S: u64 = 30;
+pub const GOLDEN_FINALE_START: u64 = LIMIT - GOLDEN_FINALE_SECS;
+pub const GOLDEN_FINAL_30_START: u64 = LIMIT - GOLDEN_FINAL_30S;
+
+pub const MILESTONE_GOLDEN_ENTER: usize = 0;
+pub const MILESTONE_OPTIMAL: usize = 1;
+pub const MILESTONE_GOLDEN_LAST_MIN: usize = 2;
+pub const MILESTONE_GOLDEN_LAST_30S: usize = 3;
+pub const MILESTONE_OVERDUE: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkPhase {
     Work,
@@ -101,6 +112,15 @@ impl Palette {
         accent_text: Rgb::new(255, 224, 92),
     };
 
+    pub const AMBER: Self = Self {
+        top: Rgb::new(255, 202, 92),
+        mid: Rgb::new(255, 148, 26),
+        bottom: Rgb::new(224, 96, 10),
+        glow: Rgb::new(255, 144, 24),
+        meniscus: Rgb::new(255, 238, 190),
+        accent_text: Rgb::new(255, 182, 76),
+    };
+
     pub const RED: Self = Self {
         top: Rgb::new(255, 118, 108),
         mid: Rgb::new(255, 69, 58),
@@ -177,6 +197,7 @@ pub struct Ember {
     pub radius: f32,
     pub brightness: f32,
     pub color: Rgb,
+    pub core_color: Rgb,
 }
 
 impl Ember {
@@ -241,8 +262,14 @@ pub struct VisualFrame {
     pub capsule_along: f32,
     /// Optional liquid shimmer sweep position (0.0 = bottom, 1.0 = top)
     pub shimmer: Option<f32>,
-    /// Ambient edge ribbon intensity for Overdue3 (0.0..1.0)
+    /// Ambient edge ribbon intensity for Overdue2/Overdue3 (0.0..1.0)
     pub edge_ribbon: f32,
+    /// Escalation factor (0.0..=1.0) during the final 60s of Golden (22:00..23:00)
+    pub finale_urgency: f32,
+    /// Remaining fraction (1.0 -> 0.0) of the shrinking golden fuse ribbon
+    pub golden_fuse_ratio: f32,
+    /// Smooth fade-in/out visibility (0.0..=1.0) of the golden fuse ribbon
+    pub golden_fuse_alpha: f32,
     /// Hover card animation factor (0.0..1.0)
     pub hover_t: f32,
     /// Subtle hover glow boost on capsule
@@ -255,10 +282,16 @@ pub struct VisualFrame {
 
 pub struct Animator {
     clock: f32,
+    breath_phase: f32,
+    last_worked_sec: u64,
+    subsec_accum: f32,
     from_palette: Palette,
     to_palette: Palette,
+    last_palette: Palette,
     palette_t: f32,
     last_tone: usize,
+    fuse_alpha: f32,
+    fuse_ratio: f32,
     peek: Option<PeekAnim>,
     shimmer: Option<ShimmerAnim>,
     ripples: Vec<Ripple>,
@@ -292,10 +325,16 @@ impl Animator {
     pub fn new() -> Self {
         Self {
             clock: 0.0,
+            breath_phase: 0.0,
+            last_worked_sec: 0,
+            subsec_accum: 0.0,
             from_palette: Palette::BLUE,
             to_palette: Palette::BLUE,
+            last_palette: Palette::BLUE,
             palette_t: 1.0,
             last_tone: 0,
+            fuse_alpha: 0.0,
+            fuse_ratio: 1.0,
             peek: None,
             shimmer: None,
             ripples: Vec::with_capacity(6),
@@ -317,11 +356,16 @@ impl Animator {
     }
 
     pub fn reset(&mut self) {
-        let current = self.current_palette();
+        let current = self.last_palette;
         self.from_palette = current;
         self.to_palette = Palette::BLUE;
         self.palette_t = 0.0;
         self.last_tone = 0;
+        self.breath_phase = 0.0;
+        self.last_worked_sec = 0;
+        self.subsec_accum = 0.0;
+        self.fuse_alpha = 0.0;
+        self.fuse_ratio = 1.0;
         self.peek = None;
         self.shimmer = None;
         self.ripples.clear();
@@ -354,7 +398,7 @@ impl Animator {
         let silent = mode == EffectiveMode::SilentVisual;
         let boost = if silent { 1.35 } else { 0.92 };
         match index {
-            0 => {
+            MILESTONE_GOLDEN_ENTER => {
                 // 17m: entering golden double-points window
                 self.start_peek(11.0 * boost, 2.3, 0.0);
                 self.spawn_ripple(
@@ -366,7 +410,7 @@ impl Animator {
                 );
                 self.start_shimmer(1.1, false);
             }
-            1 => {
+            MILESTONE_OPTIMAL => {
                 // 20m: optimal rest point
                 self.start_peek(13.5 * boost, 2.6, 0.0);
                 self.spawn_ripple(
@@ -378,7 +422,37 @@ impl Animator {
                 );
                 self.start_shimmer(1.3, false);
             }
-            2 => {
+            MILESTONE_GOLDEN_LAST_MIN => {
+                // 22m: Last Call — 60s left for double points!
+                self.start_peek(16.0 * boost, 2.6, 2.8 * boost);
+                self.spawn_ripple(
+                    Palette::AMBER.glow,
+                    128.0 * boost,
+                    248.0 * boost,
+                    if silent { 0.78 } else { 0.52 },
+                    2.5,
+                );
+                self.start_shimmer(1.35, true);
+                for _ in 0..3 {
+                    self.spawn_golden_ember(0.25, silent);
+                }
+            }
+            MILESTONE_GOLDEN_LAST_30S => {
+                // 22:30: Final 30s nudge!
+                self.start_peek(15.0 * boost, 2.25, 3.8 * boost);
+                self.spawn_ripple(
+                    Palette::AMBER.glow,
+                    122.0 * boost,
+                    236.0 * boost,
+                    if silent { 0.76 } else { 0.50 },
+                    2.2,
+                );
+                self.start_shimmer(1.0, false);
+                for _ in 0..2 {
+                    self.spawn_golden_ember(0.7, silent);
+                }
+            }
+            MILESTONE_OVERDUE => {
                 // 23m: overdue begins
                 self.start_peek(13.0 * boost, 2.5, if silent { 2.5 } else { 1.2 });
                 self.spawn_ripple(
@@ -411,6 +485,7 @@ impl Animator {
         }
         self.palette_t < 1.0
             || self.hover_t > 0.001
+            || self.fuse_alpha > 0.005
             || self.peek.is_some()
             || self.shimmer.is_some()
             || !self.ripples.is_empty()
@@ -436,22 +511,63 @@ impl Animator {
         let dt = dt.clamp(0.0, 0.12);
         self.clock += dt;
 
+        // Track smooth sub-second progression so the shrinking golden fuse glides at 40 FPS
+        if worked != self.last_worked_sec {
+            self.last_worked_sec = worked;
+            self.subsec_accum = 0.0;
+        } else if dt > 0.0 {
+            self.subsec_accum = (self.subsec_accum + dt).min(0.999);
+        }
+        let worked_f = worked as f32 + self.subsec_accum;
+
         let phase = WorkPhase::from_worked(worked);
         let silent = mode == EffectiveMode::SilentVisual;
+        let in_golden_finale = phase == WorkPhase::Golden && worked >= GOLDEN_FINALE_START;
+        let finale_urgency = if in_golden_finale {
+            ((worked_f - GOLDEN_FINALE_START as f32) / GOLDEN_FINALE_SECS as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if in_golden_finale {
+            self.fuse_ratio = (1.0 - finale_urgency).clamp(0.0, 1.0);
+        }
+        let fuse_target = if in_golden_finale && !dragging { 1.0 } else { 0.0 };
+        let fuse_speed = if fuse_target > self.fuse_alpha {
+            1.0 / 0.65
+        } else {
+            1.0 / 0.35
+        };
+        if (self.fuse_alpha - fuse_target).abs() <= fuse_speed * dt {
+            self.fuse_alpha = fuse_target;
+        } else if self.fuse_alpha < fuse_target {
+            self.fuse_alpha += fuse_speed * dt;
+        } else {
+            self.fuse_alpha -= fuse_speed * dt;
+        }
+
         let insistence = if worked > OVERDUE_STAGE3 {
             ((worked - OVERDUE_STAGE3) as f32 / (20.0 * 60.0)).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
-        // Smooth palette crossfade
+        // Integrate breath phase monotonically so accelerating Golden Finale never phase-jumps
+        let breath_period = match phase {
+            WorkPhase::Work => 4.0,
+            WorkPhase::Golden => 4.0 - 2.65 * smoothstep(finale_urgency),
+            WorkPhase::Overdue1 => 3.1,
+            WorkPhase::Overdue2 => 2.3,
+            WorkPhase::Overdue3 => 1.75 - insistence * 0.3,
+        };
+        self.breath_phase = (self.breath_phase + dt / breath_period).fract();
+
+        // Smooth palette crossfade (with warm Gold -> Amber ramp during Golden Finale)
         let target_tone = phase.tone_index();
         if target_tone != self.last_tone {
-            self.from_palette = self.current_palette();
+            self.from_palette = self.last_palette;
             self.to_palette = Palette::for_tone(target_tone);
             self.palette_t = 0.0;
             self.last_tone = target_tone;
-            // Entering Stage 2 or 3 gets an immediate expressive cue
             if phase == WorkPhase::Overdue1 && self.peek.is_none() {
                 self.nudge_timer = 0.0;
             }
@@ -459,7 +575,13 @@ impl Animator {
         if self.palette_t < 1.0 {
             self.palette_t = (self.palette_t + dt / 1.35).min(1.0);
         }
-        let palette = self.current_palette();
+        let base_palette = self.current_palette();
+        let palette = if in_golden_finale {
+            base_palette.lerp(Palette::AMBER, smoothstep(finale_urgency))
+        } else {
+            base_palette
+        };
+        self.last_palette = palette;
 
         // Hover HUD smooth interpolation
         let hover_target = if hovered && !dragging { 1.0 } else { 0.0 };
@@ -483,7 +605,22 @@ impl Animator {
             self.base_inward += (0.0 - self.base_inward) * lerp_rate;
         } else if !hovered {
             let target_base_inward = match phase {
-                WorkPhase::Work | WorkPhase::Golden | WorkPhase::Overdue1 => 0.0,
+                WorkPhase::Work | WorkPhase::Overdue1 => 0.0,
+                WorkPhase::Golden => {
+                    if in_golden_finale {
+                        // Gently leans out from the edge during the final 60s ("I'm waiting for your click!")
+                        let base = if silent { 2.2 } else { 1.6 }
+                            + (if silent { 5.2 } else { 3.8 }) * smoothstep(finale_urgency);
+                        let bob = if cursor_near {
+                            0.0
+                        } else {
+                            (self.breath_phase * TAU).sin() * (1.1 + 1.0 * finale_urgency)
+                        };
+                        (base + bob).max(0.0)
+                    } else {
+                        0.0
+                    }
+                }
                 WorkPhase::Overdue2 => {
                     let base = if silent { 8.0 } else { 5.5 };
                     let bob = if cursor_near {
@@ -508,9 +645,28 @@ impl Animator {
             self.base_inward += (target_base_inward - self.base_inward) * lerp_rate;
         }
 
-        // Periodic overdue nudges (peek + ripple + shimmer)
+        // Periodic nudges: visual-only 15s final pulse in last 30s of Golden + escalating Overdue nudges
         if !dragging && !hovered {
             match phase {
+                WorkPhase::Golden if worked >= GOLDEN_FINAL_30_START => {
+                    self.nudge_timer += dt;
+                    if self.nudge_timer >= 15.0 && !cursor_near {
+                        self.nudge_timer = 0.0;
+                        let boost = if silent { 1.25 } else { 0.95 };
+                        self.start_peek(11.0 * boost, 1.9, 2.6 * boost);
+                        self.spawn_ripple(
+                            Palette::AMBER.glow,
+                            116.0 * boost,
+                            228.0 * boost,
+                            if silent { 0.70 } else { 0.46 },
+                            2.0,
+                        );
+                        self.start_shimmer(1.15, true);
+                        for _ in 0..2 {
+                            self.spawn_golden_ember(finale_urgency, silent);
+                        }
+                    }
+                }
                 WorkPhase::Overdue1 => {
                     self.nudge_timer += dt;
                     let interval = if silent { 110.0 } else { 160.0 };
@@ -684,14 +840,17 @@ impl Animator {
         }
         self.ripples.retain(|r| r.age < r.duration);
 
-        // Spawn & advance luminous embers in Overdue2 and Overdue3
+        // Spawn & advance luminous embers in Golden final 30s and Overdue2/Overdue3
         if !dragging {
+            let golden_final_30 = phase == WorkPhase::Golden && worked >= GOLDEN_FINAL_30_START;
             let spawn_rate = match phase {
+                WorkPhase::Golden if golden_final_30 => if silent { 1.15 } else { 0.72 },
                 WorkPhase::Overdue2 => if silent { 1.15 } else { 0.75 },
                 WorkPhase::Overdue3 => (2.6 + insistence * 2.4) * if silent { 1.25 } else { 1.0 },
                 _ => 0.0,
             };
             let max_embers = match phase {
+                WorkPhase::Golden if golden_final_30 => 4,
                 WorkPhase::Overdue2 => 6,
                 WorkPhase::Overdue3 => 16,
                 _ => 0,
@@ -701,7 +860,11 @@ impl Animator {
                 while self.ember_accum >= 1.0 {
                     self.ember_accum -= 1.0;
                     if self.embers.len() < max_embers {
-                        self.spawn_ember(phase, insistence, silent);
+                        if golden_final_30 {
+                            self.spawn_golden_ember(finale_urgency, silent);
+                        } else {
+                            self.spawn_ember(phase, insistence, silent);
+                        }
                     }
                 }
             } else {
@@ -723,24 +886,25 @@ impl Animator {
         let breath = match phase {
             WorkPhase::Work => 0.0,
             WorkPhase::Golden => {
-                // 4.0s meditative deep breath
-                let wave = 0.5 - 0.5 * (self.clock * TAU / 4.0).cos();
-                (0.24 + 0.52 * wave) * silent_glow_mult
+                // Smoothly accelerates from 4.0s meditative breath down to 1.35s warm pulse in the final 60s
+                let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
+                let base = 0.24 + 0.18 * finale_urgency;
+                let amp = 0.52 + 0.24 * finale_urgency;
+                (base + amp * wave) * silent_glow_mult
             }
             WorkPhase::Overdue1 => {
                 // 3.1s deeper crimson breath
-                let wave = 0.5 - 0.5 * (self.clock * TAU / 3.1).cos();
+                let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
                 (0.32 + 0.56 * wave) * silent_glow_mult
             }
             WorkPhase::Overdue2 => {
                 // Heartbeat lub-dub over 2.3s
-                let hb = heartbeat_wave(self.clock / 2.3);
+                let hb = heartbeat_wave(self.breath_phase);
                 (0.36 + 0.68 * hb) * silent_glow_mult
             }
             WorkPhase::Overdue3 => {
                 // Lively emphatic double-pulse over 1.75s..1.45s
-                let period = 1.75 - insistence * 0.3;
-                let hb = heartbeat_wave(self.clock / period);
+                let hb = heartbeat_wave(self.breath_phase);
                 (0.55 + (0.65 + insistence * 0.25) * hb) * silent_glow_mult
             }
         };
@@ -749,7 +913,7 @@ impl Animator {
         let glow_level = (breath + hover_boost * 0.28).min(1.5);
 
         let edge_ribbon = match phase {
-            WorkPhase::Overdue2 => (0.14 + 0.12 * heartbeat_wave(self.clock / 2.3)) * if silent { 1.3 } else { 1.0 },
+            WorkPhase::Overdue2 => (0.14 + 0.12 * heartbeat_wave(self.breath_phase)) * if silent { 1.3 } else { 1.0 },
             WorkPhase::Overdue3 => {
                 let pulse = 0.5 + 0.5 * (self.clock * TAU / 2.8).sin();
                 ((0.30 + insistence * 0.28) + 0.24 * pulse) * if silent { 1.25 } else { 1.0 }
@@ -769,11 +933,13 @@ impl Animator {
             (self.patrol_current + peek_along).clamp(patrol_min, patrol_max)
         };
 
+        let golden_fuse_alpha = ease_out_cubic(self.fuse_alpha) * if silent { 1.15 } else { 1.0 };
         let aura_visible = !dragging
             && (glow_level > 0.02
                 || !self.ripples.is_empty()
                 || !self.embers.is_empty()
-                || edge_ribbon > 0.01);
+                || edge_ribbon > 0.01
+                || self.fuse_alpha > 0.01);
 
         VisualFrame {
             palette,
@@ -785,6 +951,9 @@ impl Animator {
             capsule_along,
             shimmer,
             edge_ribbon,
+            finale_urgency,
+            golden_fuse_ratio: self.fuse_ratio,
+            golden_fuse_alpha: golden_fuse_alpha.min(1.15),
             hover_t: hover_boost,
             hover_boost,
             insistence,
@@ -875,6 +1044,37 @@ impl Animator {
             radius,
             brightness: (if strong { 0.72 } else { 0.48 }) * if silent { 1.15 } else { 1.0 },
             color,
+            core_color: Palette::RED.meniscus,
+        });
+    }
+
+    fn spawn_golden_ember(&mut self, urgency: f32, silent: bool) {
+        let along = self.patrol_current + (self.next_f32() - 0.5) * 144.0;
+        let speed = 13.0 + self.next_f32() * (16.0 + urgency * 10.0);
+        let radius = 1.6 + self.next_f32() * 1.9;
+        let color = if self.next_f32() > 0.35 {
+            Palette::GOLD.glow.lerp(Palette::AMBER.glow, urgency)
+        } else {
+            Palette::GOLD.top
+        };
+        let life = 1.5 + self.next_f32() * 1.1;
+        let inward = self.base_inward + 5.0 + self.next_f32() * 7.0;
+        let v_along = (self.next_f32() - 0.5) * 14.0;
+        let sway_phase = self.next_f32() * TAU;
+        let sway_amp = 6.0 + self.next_f32() * 10.0;
+        self.embers.push(Ember {
+            age: 0.0,
+            life,
+            inward,
+            along,
+            v_inward: speed,
+            v_along,
+            sway_phase,
+            sway_amp,
+            radius,
+            brightness: (0.46 + 0.18 * urgency) * if silent { 1.18 } else { 1.0 },
+            color,
+            core_color: Palette::GOLD.meniscus,
         });
     }
 
@@ -1025,5 +1225,60 @@ mod tests {
         }
         let returned = anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
         assert_eq!(returned.capsule_inward, 0.0);
+    }
+
+    #[test]
+    fn golden_finale_warms_shrinks_fuse_leans_out_and_freezes_on_hover() {
+        let mut anim = Animator::new();
+        // Before 22:00 (e.g. 21:00 = 1260s): calm golden, no fuse, no base lean-out
+        for _ in 0..40 {
+            anim.step(0.05, 1260, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        }
+        let calm = anim.step(0.05, 1260, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        assert_eq!(calm.finale_urgency, 0.0);
+        assert_eq!(calm.golden_fuse_alpha, 0.0);
+        assert_eq!(calm.capsule_inward, 0.0);
+
+        // At 22:00 (1320s): Last Call milestone triggers peek, ripple, shimmer, and warm golden embers
+        anim.trigger_milestone(MILESTONE_GOLDEN_LAST_MIN, EffectiveMode::SilentVisual);
+        assert!(!anim.ripples().is_empty());
+        assert!(!anim.embers().is_empty());
+        assert_eq!(anim.embers()[0].core_color.g, Palette::GOLD.meniscus.g);
+
+        // Advance through 22:05 -> 22:45 -> 22:55 and check fuse shrinks + color warms toward Amber
+        let mut early_fuse = 0.0f32;
+        for _ in 0..25 {
+            let f = anim.step(0.05, 1325, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            early_fuse = f.golden_fuse_ratio;
+        }
+        let f_mid = anim.step(0.05, 1350, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        assert!(f_mid.golden_fuse_alpha > 0.8);
+        assert!(f_mid.golden_fuse_ratio < early_fuse);
+        assert!(f_mid.finale_urgency > 0.45 && f_mid.finale_urgency < 0.6);
+
+        // Wait for peek to finish and verify steady finale base lean-out at 22:55 (1375s)
+        let mut late = f_mid;
+        for _ in 0..80 {
+            late = anim.step(0.05, 1375, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        }
+        assert!(late.golden_fuse_ratio < 0.15);
+        assert!(late.capsule_inward > 2.0);
+        assert!(late.palette.mid.g < Palette::GOLD.mid.g - 40.0);
+
+        // Hovering during Golden Finale freezes capsule position rock-steady under the cursor
+        let locked = anim.step(0.05, 1375, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+        for _ in 0..25 {
+            let held = anim.step(0.05, 1375, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+            assert_eq!(held.capsule_inward, locked.capsule_inward);
+            assert_eq!(held.capsule_along, locked.capsule_along);
+        }
+
+        // After 23:00 (1381s): golden fuse smoothly fades out to 0
+        let mut after = late;
+        for _ in 0..30 {
+            after = anim.step(0.05, 1381, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        }
+        assert_eq!(after.phase, WorkPhase::Overdue1);
+        assert_eq!(after.golden_fuse_alpha, 0.0);
     }
 }
