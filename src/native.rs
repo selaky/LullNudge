@@ -1,10 +1,16 @@
 use crate::{
     anim::{
-        Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
-        MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL,
-        MILESTONE_OVERDUE, Palette, VisualFrame, WorkPhase, ease_out_cubic,
+        Animator, BedtimeVisual, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START,
+        MILESTONE_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_OVERDUE, MILESTONE_BEDTIME_WINDDOWN,
+        MILESTONE_GOLDEN_ENTER, MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN,
+        MILESTONE_OPTIMAL, MILESTONE_OVERDUE, Palette, VisualFrame, WorkPhase, ease_out_cubic,
     },
     audio::{EffectiveMode, ReminderMode},
+    bedtime::{
+        BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS,
+        LAST_CALL_SECS, LocalClock, STEP_MINUTES, format_overdue_duration, snooze_duration_secs,
+        veil_intensity,
+    },
     model::{BONUS, LIMIT, Rest, Session, WORK},
 };
 use std::result::Result::Ok;
@@ -43,6 +49,40 @@ const HUD_W: f32 = 160.0;
 const HUD_H: f32 = 82.0;
 const HUD_PAD: f32 = 10.0;
 const SOUND_REST_DONE: usize = 5;
+const SOUND_BEDTIME_WINDDOWN: usize = 6;
+const SOUND_BEDTIME_LAST_CALL: usize = 7;
+const SOUND_BEDTIME_CURTAIN: usize = 8;
+
+unsafe extern "system" fn collect_monitor_rect(
+    _monitor: HMONITOR,
+    _dc: HDC,
+    rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    unsafe {
+        if !rect.is_null() && data != 0 {
+            let list = &mut *(data as *mut Vec<RECT>);
+            list.push(*rect);
+        }
+    }
+    1
+}
+
+fn monitor_rects(fallback: RECT) -> Vec<RECT> {
+    let mut rects = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor_rect),
+            (&mut rects as *mut Vec<RECT>) as LPARAM,
+        );
+    }
+    if rects.is_empty() {
+        rects.push(fallback);
+    }
+    rects
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
@@ -589,6 +629,64 @@ impl Surface {
         }
     }
 
+    /// Draws an anti-aliased luminous crescent moon using GDI+ path exclusion.
+    fn draw_crescent_moon(&self, cx: f32, cy: f32, radius: f32) {
+        self.radial_glow(
+            cx,
+            cy,
+            radius * 2.6,
+            radius * 2.6,
+            Palette::TWILIGHT.glow,
+            0.24,
+        );
+        unsafe {
+            let mut outer = null_mut();
+            gdip(GdipCreatePath(FillModeAlternate, &mut outer));
+            gdip(GdipAddPathEllipse(
+                outer,
+                cx - radius,
+                cy - radius,
+                radius * 2.0,
+                radius * 2.0,
+            ));
+
+            let cut_r = radius * 0.90;
+            let cut_cx = cx + radius * 0.44;
+            let cut_cy = cy - radius * 0.24;
+            let mut cutout = null_mut();
+            gdip(GdipCreatePath(FillModeAlternate, &mut cutout));
+            gdip(GdipAddPathEllipse(
+                cutout,
+                cut_cx - cut_r,
+                cut_cy - cut_r,
+                cut_r * 2.0,
+                cut_r * 2.0,
+            ));
+
+            gdip(GdipSetClipPath(self.graphics, outer, CombineModeReplace));
+            gdip(GdipSetClipPath(self.graphics, cutout, CombineModeExclude));
+            self.fill_linear_gradient_rect(
+                cx - radius,
+                cy - radius,
+                radius * 2.0,
+                radius * 2.0,
+                PointF {
+                    X: cx - radius,
+                    Y: cy - radius,
+                },
+                PointF {
+                    X: cx + radius,
+                    Y: cy + radius,
+                },
+                &[0xfff8f4ff, 0xffd2beff, 0xff9e82f0],
+                &[0.0, 0.52, 1.0],
+            );
+            gdip(GdipResetClip(self.graphics));
+            GdipDeletePath(cutout);
+            GdipDeletePath(outer);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn text_aligned(
         &self,
@@ -749,11 +847,13 @@ impl Drop for Surface {
 struct App {
     monitor: HWND,
     aura: HWND,
+    veil: HWND,
     hud: HWND,
     overlay: HWND,
     menu: HWND,
     capsule: Surface,
     aura_surface: Surface,
+    veil_surface: Option<Surface>,
     hud_surface: Surface,
     shade: Option<Surface>,
     popup: Option<Surface>,
@@ -767,6 +867,23 @@ struct App {
     scale: f32,
     session: Session,
     rest: Option<(Rest, u64)>,
+    bedtime_config: BedtimeConfig,
+    bedtime: BedtimeSnapshot,
+    bedtime_night_id: Option<i64>,
+    bedtime_prev_stage: u8,
+    bedtime_curtain: bool,
+    bedtime_snooze_until: Option<u64>,
+    bedtime_snooze_duration: u64,
+    bedtime_snooze_count: u32,
+    bedtime_startup_grace_until: Option<u64>,
+    curtain_open_ticks: u64,
+    snooze_hold_mouse: bool,
+    snooze_hold_key: bool,
+    snooze_hold_progress: f32,
+    snooze_hover: bool,
+    veil_shown: bool,
+    veil_alpha: f32,
+    veil_presented_alpha: u8,
     overlay_alpha: f32,
     overlay_fade_out: Option<OverlayFadeOut>,
     started: u64,
@@ -779,6 +896,7 @@ struct App {
     high_fps: bool,
     selected: i32,
     hover_segment: i32,
+    hover_bedtime_seg: i32,
     startup_enabled: bool,
     reminder_mode: ReminderMode,
     system_muted: bool,
@@ -927,7 +1045,16 @@ impl App {
                 right: GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
                 bottom: GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
             };
-            if self.rest.is_some() {
+            if self.veil_surface.is_some() {
+                self.rebuild_veil_surface();
+                if self.veil_shown {
+                    let a = self.veil_presented_alpha.max(1);
+                    if let Some(surface) = self.veil_surface.as_ref() {
+                        surface.present_alpha(self.veil, self.desktop.left, self.desktop.top, a);
+                    }
+                }
+            }
+            if self.rest.is_some() || self.bedtime_curtain {
                 self.prepare_overlay();
             }
         }
@@ -1028,6 +1155,17 @@ impl App {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                    if self.veil_shown {
+                        SetWindowPos(
+                            self.veil,
+                            self.aura,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
         }
@@ -1045,7 +1183,223 @@ impl App {
         }
     }
 
+    fn rebuild_veil_surface(&mut self) {
+        let width = (self.desktop.right - self.desktop.left).max(1);
+        let height = (self.desktop.bottom - self.desktop.top).max(1);
+        let surface = Surface::new(width, height, 1.0);
+        // Base deep twilight-indigo wash (modulated via SourceConstantAlpha by veil_intensity)
+        surface.clear(0x76080716);
+
+        // Per-monitor soft edge vignette so every screen gently dims inward like theater lights
+        let monitors = monitor_rects(self.desktop);
+        for rect in monitors {
+            let mx = (rect.left - self.desktop.left) as f32;
+            let my = (rect.top - self.desktop.top) as f32;
+            let mw = (rect.right - rect.left).max(1) as f32;
+            let mh = (rect.bottom - rect.top).max(1) as f32;
+            let edge_x = (mw * 0.20).clamp(90.0, 320.0);
+            let edge_y = (mh * 0.22).clamp(80.0, 260.0);
+            let edge_color = 0x52050410u32;
+            let edge_mid = 0x1a050410u32;
+            let edge_zero = 0x00050410u32;
+
+            surface.fill_linear_gradient_rect(
+                mx,
+                my,
+                edge_x,
+                mh,
+                PointF { X: mx, Y: my },
+                PointF {
+                    X: mx + edge_x,
+                    Y: my,
+                },
+                &[edge_color, edge_mid, edge_zero],
+                &[0.0, 0.45, 1.0],
+            );
+            surface.fill_linear_gradient_rect(
+                mx + mw - edge_x,
+                my,
+                edge_x,
+                mh,
+                PointF {
+                    X: mx + mw,
+                    Y: my,
+                },
+                PointF {
+                    X: mx + mw - edge_x,
+                    Y: my,
+                },
+                &[edge_color, edge_mid, edge_zero],
+                &[0.0, 0.45, 1.0],
+            );
+            surface.fill_linear_gradient_rect(
+                mx,
+                my,
+                mw,
+                edge_y,
+                PointF { X: mx, Y: my },
+                PointF {
+                    X: mx,
+                    Y: my + edge_y,
+                },
+                &[edge_color, edge_mid, edge_zero],
+                &[0.0, 0.45, 1.0],
+            );
+            surface.fill_linear_gradient_rect(
+                mx,
+                my + mh - edge_y,
+                mw,
+                edge_y,
+                PointF {
+                    X: mx,
+                    Y: my + mh,
+                },
+                PointF {
+                    X: mx,
+                    Y: my + mh - edge_y,
+                },
+                &[edge_color, edge_mid, edge_zero],
+                &[0.0, 0.45, 1.0],
+            );
+        }
+
+        unsafe {
+            win(SetWindowPos(
+                self.veil,
+                self.aura,
+                self.desktop.left,
+                self.desktop.top,
+                surface.width,
+                surface.height,
+                SWP_NOACTIVATE,
+            ));
+        }
+        self.veil_surface = Some(surface);
+        self.veil_presented_alpha = 0;
+    }
+
+    fn set_veil_visible(&mut self, show: bool) {
+        if self.veil_shown != show {
+            self.veil_shown = show;
+            unsafe {
+                ShowWindow(
+                    self.veil,
+                    if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                );
+                if show {
+                    // Keep capsule -> aura -> veil strictly ordered topmost so capsule shines cleanly above the veil
+                    SetWindowPos(
+                        self.monitor,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        self.aura,
+                        self.monitor,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        self.veil,
+                        self.aura,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    fn update_veil(&mut self, dt: f32) {
+        let target = if self.rest.is_none() && !self.bedtime_curtain {
+            if let BedtimePhase::PastBedtime { overdue_secs } = self.bedtime.phase {
+                veil_intensity(overdue_secs)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let speed = if target > self.veil_alpha {
+            1.0 / 0.85
+        } else {
+            1.0 / 0.45
+        };
+        if (self.veil_alpha - target).abs() <= speed * dt {
+            self.veil_alpha = target;
+        } else if self.veil_alpha < target {
+            self.veil_alpha += speed * dt;
+        } else {
+            self.veil_alpha -= speed * dt;
+        }
+
+        if self.veil_alpha <= 0.004 {
+            self.veil_alpha = 0.0;
+            self.veil_presented_alpha = 0;
+            self.set_veil_visible(false);
+            if !self.bedtime.phase.is_past() {
+                self.veil_surface = None;
+            }
+            return;
+        }
+
+        if self.veil_surface.is_none() {
+            self.rebuild_veil_surface();
+        }
+        self.set_veil_visible(true);
+        let alpha_byte = (self.veil_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if alpha_byte != self.veil_presented_alpha {
+            self.veil_presented_alpha = alpha_byte;
+            if let Some(surface) = self.veil_surface.as_ref() {
+                surface.present_alpha(self.veil, self.desktop.left, self.desktop.top, alpha_byte);
+            }
+        }
+    }
+
+    fn snooze_remaining_secs(&self, tick_now: u64) -> u64 {
+        self.bedtime_snooze_until
+            .map(|until| until.saturating_sub(tick_now) / 10_000_000)
+            .unwrap_or(0)
+    }
+
+    fn bedtime_visual(&self, tick_now: u64) -> BedtimeVisual {
+        match self.bedtime.phase {
+            BedtimePhase::Off | BedtimePhase::Daytime => BedtimeVisual::None,
+            BedtimePhase::WindDown { .. } => BedtimeVisual::WindDown,
+            BedtimePhase::LastCall { remaining_secs } => BedtimeVisual::LastCall {
+                ratio: (remaining_secs as f32 / LAST_CALL_SECS as f32).clamp(0.0, 1.0),
+            },
+            BedtimePhase::PastBedtime { overdue_secs } => {
+                let dur = self.bedtime_snooze_duration.max(1) as f32;
+                let rem = self
+                    .bedtime_snooze_until
+                    .map(|until| until.saturating_sub(tick_now) as f32 / 10_000_000.0)
+                    .unwrap_or(0.0);
+                BedtimeVisual::PastBedtime {
+                    snooze_ratio: (rem / dur).clamp(0.0, 1.0),
+                    intensity: veil_intensity(overdue_secs),
+                }
+            }
+        }
+    }
+
+    fn overlay_active(&self) -> bool {
+        self.rest.is_some() || self.bedtime_curtain
+    }
+
     fn render_work_frame(&mut self, dt: f32) {
+        let tick_now = now();
         let worked = self.worked();
         let mode = self.effective_mode();
         let dragging = self.drag.is_some();
@@ -1055,8 +1409,9 @@ impl App {
             self.hovered || self.cursor_near_capsule()
         };
         let (pmin, pmax) = self.patrol_bounds();
-        let hovered = self.hovered && self.popup.is_none() && self.rest.is_none();
-        let frame = self.anim.step(
+        let hovered = self.hovered && self.popup.is_none() && !self.overlay_active();
+        let bedtime_vis = self.bedtime_visual(tick_now);
+        let frame = self.anim.step_with_bedtime(
             dt,
             worked,
             mode,
@@ -1065,6 +1420,7 @@ impl App {
             dragging,
             pmin,
             pmax,
+            bedtime_vis,
         );
 
         if !dragging {
@@ -1082,14 +1438,14 @@ impl App {
 
         self.draw_capsule(&frame);
 
-        if self.rest.is_none() && frame.aura_visible {
+        if !self.overlay_active() && frame.aura_visible {
             self.set_aura_visible(true);
             self.draw_aura(&frame);
         } else {
             self.set_aura_visible(false);
         }
 
-        if self.rest.is_none() && self.popup.is_none() && frame.hover_t > 0.01 {
+        if !self.overlay_active() && self.popup.is_none() && frame.hover_t > 0.01 {
             self.set_hud_visible(true);
             self.draw_hud(&frame);
         } else {
@@ -1244,15 +1600,20 @@ impl App {
             GdipDeletePath(path);
         }
 
-        // Luminous pearl cycle dots
-        for dot in 0..3 {
-            let cy = 148.0 - dot as f32 * 12.0;
-            if self.session.cycle >= dot {
-                surface.ellipse(3.6, cy - 3.4, 6.8, 6.8, 0x38ffffff);
-                surface.ellipse(5.0, cy - 2.0, 4.0, 4.0, 0xf8ffffff);
-            } else {
-                surface.ellipse(5.0, cy - 2.0, 4.0, 4.0, 0x5c000000);
-                surface.stroke_ellipse(7.0, cy, 2.0, 2.0, 0x32ffffff, 0.7);
+        // Luminous pearl cycle dots (hidden during Bedtime LastCall / PastBedtime so sleep mode stays distinct)
+        if !matches!(
+            self.bedtime.phase,
+            BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
+        ) {
+            for dot in 0..3 {
+                let cy = 148.0 - dot as f32 * 12.0;
+                if self.session.cycle >= dot {
+                    surface.ellipse(3.6, cy - 3.4, 6.8, 6.8, 0x38ffffff);
+                    surface.ellipse(5.0, cy - 2.0, 4.0, 4.0, 0xf8ffffff);
+                } else {
+                    surface.ellipse(5.0, cy - 2.0, 4.0, 4.0, 0x5c000000);
+                    surface.stroke_ellipse(7.0, cy, 2.0, 2.0, 0x32ffffff, 0.7);
+                }
             }
         }
 
@@ -1584,11 +1945,16 @@ impl App {
             1.0,
         );
 
-        // Row 1: Crisp elapsed timer (MM:SS)
-        let mins = frame.worked / 60;
-        let secs = frame.worked % 60;
+        // Row 1: Crisp timer (elapsed focus time, bedtime countdown, or late-night clock)
+        let headline = match self.bedtime.phase {
+            BedtimePhase::PastBedtime { .. } => self.bedtime.clock.format_hm(),
+            BedtimePhase::LastCall { remaining_secs } => {
+                format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60)
+            }
+            _ => format!("{:02}:{:02}", frame.worked / 60, frame.worked % 60),
+        };
         surface.text_aligned(
-            &format!("{mins:02}:{secs:02}"),
+            &headline,
             "Segoe UI",
             22.0,
             true,
@@ -1632,20 +1998,34 @@ impl App {
         );
 
         // Row 2: Colored dot + phase status
-        let status = match frame.phase {
-            WorkPhase::Work => "专注中".to_owned(),
-            WorkPhase::Golden => {
-                let rem = LIMIT.saturating_sub(frame.worked);
-                if rem <= 60 {
-                    format!("即将结束 · {:02}:{:02}", rem / 60, rem % 60)
+        let status = match self.bedtime.phase {
+            BedtimePhase::PastBedtime { overdue_secs } => {
+                if overdue_secs < 60 {
+                    "就寝时间".to_owned()
                 } else {
-                    format!("双倍 · 剩 {:02}:{:02}", rem / 60, rem % 60)
+                    format!("晚睡 {}", format_overdue_duration(overdue_secs))
                 }
             }
-            WorkPhase::Overdue1 | WorkPhase::Overdue2 | WorkPhase::Overdue3 => {
-                let over = frame.worked.saturating_sub(LIMIT);
-                format!("已超时 +{:02}:{:02}", over / 60, over % 60)
+            BedtimePhase::LastCall { .. } => "即将就寝".to_owned(),
+            BedtimePhase::WindDown { remaining_secs } if frame.phase == WorkPhase::Work => {
+                let mins = remaining_secs.div_ceil(60);
+                format!("距就寝 {mins} 分")
             }
+            _ => match frame.phase {
+                WorkPhase::Work => "专注中".to_owned(),
+                WorkPhase::Golden => {
+                    let rem = LIMIT.saturating_sub(frame.worked);
+                    if rem <= 60 {
+                        format!("即将结束 · {:02}:{:02}", rem / 60, rem % 60)
+                    } else {
+                        format!("双倍 · 剩 {:02}:{:02}", rem / 60, rem % 60)
+                    }
+                }
+                WorkPhase::Overdue1 | WorkPhase::Overdue2 | WorkPhase::Overdue3 => {
+                    let over = frame.worked.saturating_sub(LIMIT);
+                    format!("已超时 +{:02}:{:02}", over / 60, over % 60)
+                }
+            },
         };
         surface.radial_glow(x + 18.0, y + 44.5, 6.5, 6.5, frame.palette.glow, 0.55);
         surface.ellipse(x + 15.0, y + 41.5, 6.0, 6.0, frame.palette.mid.argb(1.0));
@@ -1664,38 +2044,77 @@ impl App {
             StringAlignmentNear,
         );
 
-        // Row 3: Cycle pearl dots + next rest kind + score (zero instructional clutter)
-        for dot in 0..3 {
-            let dx = x + 15.0 + dot as f32 * 9.0;
-            let dy = y + 63.0;
-            let lit = self.session.cycle >= dot;
-            surface.ellipse(
-                dx,
-                dy,
-                5.0,
-                5.0,
-                if lit { 0xe8ffffff } else { 0x32ffffff },
-            );
+        // Row 3: Cycle dots + next rest (or bedtime/snooze summary) + score
+        match self.bedtime.phase {
+            BedtimePhase::PastBedtime { .. } => {
+                let rem = self.snooze_remaining_secs(now());
+                surface.text_aligned(
+                    &format!("剩 {:02}:{:02}", rem / 60, rem % 60),
+                    "Microsoft YaHei UI",
+                    11.0,
+                    false,
+                    RectF {
+                        X: x + 14.0,
+                        Y: y + 57.0,
+                        Width: 78.0,
+                        Height: 18.0,
+                    },
+                    0xff9aa1ad,
+                    StringAlignmentNear,
+                );
+            }
+            BedtimePhase::LastCall { .. } => {
+                surface.text_aligned(
+                    &format!("就寝 {}", self.bedtime_config.format_time()),
+                    "Microsoft YaHei UI",
+                    11.0,
+                    false,
+                    RectF {
+                        X: x + 14.0,
+                        Y: y + 57.0,
+                        Width: 78.0,
+                        Height: 18.0,
+                    },
+                    0xff9aa1ad,
+                    StringAlignmentNear,
+                );
+            }
+            _ => {
+                for dot in 0..3 {
+                    let dx = x + 15.0 + dot as f32 * 9.0;
+                    let dy = y + 63.0;
+                    let lit = self.session.cycle >= dot;
+                    surface.ellipse(
+                        dx,
+                        dy,
+                        5.0,
+                        5.0,
+                        if lit { 0xe8ffffff } else { 0x32ffffff },
+                    );
+                }
+                let mid_label = if self.bedtime.phase.is_winddown() && frame.phase != WorkPhase::Work {
+                    format!("{} 睡", self.bedtime_config.format_time())
+                } else if self.session.cycle == 2 {
+                    "大休息".to_owned()
+                } else {
+                    "小休息".to_owned()
+                };
+                surface.text_aligned(
+                    &mid_label,
+                    "Microsoft YaHei UI",
+                    11.0,
+                    false,
+                    RectF {
+                        X: x + 46.0,
+                        Y: y + 57.0,
+                        Width: 54.0,
+                        Height: 18.0,
+                    },
+                    0xff9aa1ad,
+                    StringAlignmentNear,
+                );
+            }
         }
-        let next_rest = if self.session.cycle == 2 {
-            "大休息"
-        } else {
-            "小休息"
-        };
-        surface.text_aligned(
-            next_rest,
-            "Microsoft YaHei UI",
-            11.0,
-            false,
-            RectF {
-                X: x + 46.0,
-                Y: y + 57.0,
-                Width: 52.0,
-                Height: 18.0,
-            },
-            0xff9aa1ad,
-            StringAlignmentNear,
-        );
         surface.text_aligned(
             &format!("{} 分", self.session.score),
             "Microsoft YaHei UI",
@@ -1762,7 +2181,11 @@ impl App {
                 SWP_NOACTIVATE,
             ));
         }
-        self.draw_overlay();
+        if self.bedtime_curtain {
+            self.draw_bedtime_curtain();
+        } else if self.rest.is_some() {
+            self.draw_overlay();
+        }
     }
 
     fn begin_rest(&mut self) {
@@ -1799,6 +2222,231 @@ impl App {
             }
         }
         self.update_timer_cadence();
+    }
+
+    fn begin_bedtime_curtain(&mut self, play_sound: bool) {
+        if self.bedtime_curtain || self.rest.is_some() {
+            return;
+        }
+        self.hide_menu();
+        self.hovered = false;
+        self.anim.clear_hover();
+        self.set_hud_visible(false);
+        self.set_aura_visible(false);
+        self.set_veil_visible(false);
+        self.veil_alpha = 0.0;
+        self.veil_presented_alpha = 0;
+        self.overlay_fade_out = None;
+        self.overlay_alpha = 0.04;
+        self.bedtime_curtain = true;
+        self.bedtime_startup_grace_until = None;
+        self.curtain_open_ticks = now();
+        self.snooze_hold_mouse = false;
+        self.snooze_hold_key = false;
+        self.snooze_hold_progress = 0.0;
+        self.snooze_hover = false;
+        self.prepare_overlay();
+        unsafe {
+            ShowWindow(self.overlay, SW_SHOW);
+            SetForegroundWindow(self.overlay);
+            SetFocus(self.overlay);
+        }
+        if play_sound {
+            self.refresh_audio_state(true);
+            if self.effective_mode() == EffectiveMode::Sound {
+                self.sound.send(SOUND_BEDTIME_CURTAIN).unwrap();
+            }
+        }
+        self.update_timer_cadence();
+    }
+
+    fn close_bedtime_curtain(&mut self) {
+        if !self.bedtime_curtain {
+            return;
+        }
+        self.bedtime_curtain = false;
+        self.snooze_hold_mouse = false;
+        self.snooze_hold_key = false;
+        self.snooze_hold_progress = 0.0;
+        self.snooze_hover = false;
+        unsafe {
+            if GetCapture() == self.overlay {
+                ReleaseCapture();
+            }
+        }
+        self.overlay_fade_out = Some(OverlayFadeOut {
+            alpha: self.overlay_alpha.max(0.05),
+        });
+        self.update_timer_cadence();
+    }
+
+    fn commit_bedtime_snooze(&mut self) {
+        let secs = snooze_duration_secs(self.bedtime_snooze_count);
+        self.bedtime_snooze_duration = secs;
+        self.bedtime_snooze_until = Some(now() + secs * 10_000_000);
+        self.bedtime_snooze_count = self.bedtime_snooze_count.saturating_add(1);
+        self.close_bedtime_curtain();
+        self.anim
+            .trigger_milestone(MILESTONE_BEDTIME_OVERDUE, self.effective_mode());
+        self.render_work_frame(0.0);
+        self.update_timer_cadence();
+    }
+
+    fn snooze_button_rect(width: f32, height: f32) -> (f32, f32, f32, f32) {
+        let cx = width * 0.5;
+        let cy = height * 0.48;
+        let btn_w = 188.0;
+        let btn_h = 44.0;
+        (cx - btn_w * 0.5, cy + 162.0, btn_w, btn_h)
+    }
+
+    fn draw_bedtime_curtain(&self) {
+        let Some(surface) = self.shade.as_ref() else {
+            return;
+        };
+        let width = surface.width as f32 / surface.scale;
+        let height = surface.height as f32 / surface.scale;
+        let cx = width * 0.5;
+        let cy = height * 0.48;
+
+        // Deep serene starlight backdrop + gentle moonlit glow
+        surface.clear(0xf2080714);
+        let overdue_secs = match self.bedtime.phase {
+            BedtimePhase::PastBedtime { overdue_secs } => overdue_secs,
+            _ => 0,
+        };
+        let accent = if overdue_secs >= 15 * 60 {
+            Palette::MIDNIGHT
+        } else {
+            Palette::TWILIGHT
+        };
+        surface.radial_glow(cx, cy - 28.0, 380.0, 290.0, accent.glow, 0.16);
+
+        // Self-evident vector crescent moon above the clock
+        surface.draw_crescent_moon(cx, cy - 134.0, 22.0);
+
+        let line = |y, h| RectF {
+            X: 11.0,
+            Y: y,
+            Width: width - 22.0,
+            Height: h,
+        };
+
+        // Giant crisp local wall-clock time
+        surface.text(
+            &self.bedtime.clock.format_hm(),
+            "Segoe UI",
+            108.0,
+            true,
+            line(cy - 86.0, 132.0),
+            0xfff6f4ff,
+            true,
+        );
+
+        // Single honest status line
+        let subtitle = if overdue_secs < 60 {
+            "就寝时间".to_owned()
+        } else {
+            format!("已晚睡 {}", format_overdue_duration(overdue_secs))
+        };
+        surface.text(
+            &subtitle,
+            "Microsoft YaHei UI",
+            18.0,
+            false,
+            line(cy + 56.0, 28.0),
+            accent.accent_text.argb(0.95),
+            true,
+        );
+
+        // Quiet today's score summary (only if earned today)
+        if self.session.score > 0 {
+            surface.text(
+                &format!("今日积分 {}", self.session.score),
+                "Microsoft YaHei UI",
+                14.0,
+                false,
+                line(cy + 94.0, 22.0),
+                0xff8e8ba6,
+                true,
+            );
+        }
+
+        // Hold-to-snooze pill button (frictioned 1.5s hold breaks autopilot dismissal)
+        let (bx, by, bw, bh) = Self::snooze_button_rect(width, height);
+        let radius = bh * 0.5;
+        let hold_p = self.snooze_hold_progress.clamp(0.0, 1.0);
+        let pill_bg = if self.snooze_hover || hold_p > 0.01 {
+            0x28ffffff
+        } else {
+            0x16ffffff
+        };
+        surface.fill_rounded_rect(bx, by, bw, bh, radius, pill_bg);
+
+        if hold_p > 0.004 {
+            unsafe {
+                let clip = surface.rounded_path(bx, by, bw, bh, radius);
+                gdip(GdipSetClipPath(surface.graphics, clip, CombineModeReplace));
+                surface.fill_linear_gradient_rect(
+                    bx,
+                    by,
+                    bw * hold_p,
+                    bh,
+                    PointF { X: bx, Y: by },
+                    PointF { X: bx + bw, Y: by },
+                    &[
+                        Palette::TWILIGHT.mid.argb(0.86),
+                        Palette::MIDNIGHT.mid.argb(0.92),
+                    ],
+                    &[0.0, 1.0],
+                );
+                gdip(GdipResetClip(surface.graphics));
+                GdipDeletePath(clip);
+            }
+        }
+
+        let rim_alpha = if hold_p > 0.01 {
+            0.85
+        } else if self.snooze_hover {
+            0.55
+        } else {
+            0.28
+        };
+        surface.stroke_rounded_rect(
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            radius,
+            accent.top.argb(rim_alpha),
+            1.1,
+        );
+
+        let next_mins = snooze_duration_secs(self.bedtime_snooze_count) / 60;
+        let btn_label = format!("按住延后 {next_mins} 分钟");
+        surface.text(
+            &btn_label,
+            "Microsoft YaHei UI",
+            14.0,
+            hold_p > 0.01,
+            RectF {
+                X: bx,
+                Y: by,
+                Width: bw,
+                Height: bh,
+            },
+            if self.snooze_hover || hold_p > 0.01 {
+                0xfff8f6ff
+            } else {
+                0xffd6d2e8
+            },
+            true,
+        );
+
+        let alpha = (ease_out_cubic(self.overlay_alpha) * 255.0)
+            .round()
+            .clamp(1.0, 255.0) as u8;
+        surface.present_alpha(self.overlay, self.desktop.left, self.desktop.top, alpha);
     }
 
     fn draw_overlay(&self) {
@@ -1929,18 +2577,115 @@ impl App {
         surface.present_alpha(self.overlay, self.desktop.left, self.desktop.top, alpha);
     }
 
+    fn bedtime_stage_code(phase: BedtimePhase) -> u8 {
+        match phase {
+            BedtimePhase::Off | BedtimePhase::Daytime => 0,
+            BedtimePhase::WindDown { .. } => 1,
+            BedtimePhase::LastCall { .. } => 2,
+            BedtimePhase::PastBedtime { .. } => 3,
+        }
+    }
+
+    fn update_bedtime(&mut self, tick_now: u64, allow_auto_trigger: bool) {
+        let snap = self.bedtime_config.evaluate(LocalClock::now());
+        self.bedtime = snap;
+
+        // Reset nightly state cleanly whenever a new evening cycle starts
+        if self.bedtime_night_id != Some(snap.night_id) {
+            self.bedtime_night_id = Some(snap.night_id);
+            self.bedtime_snooze_until = None;
+            self.bedtime_snooze_count = 0;
+            self.bedtime_snooze_duration = FIRST_SNOOZE_SECS;
+            self.bedtime_prev_stage = 0;
+            if self.bedtime_curtain && !snap.phase.is_past() {
+                self.close_bedtime_curtain();
+            }
+        }
+
+        let stage = Self::bedtime_stage_code(snap.phase);
+
+        if stage == 0 {
+            self.bedtime_snooze_until = None;
+            self.bedtime_startup_grace_until = None;
+            if self.bedtime_curtain {
+                self.close_bedtime_curtain();
+            }
+            self.bedtime_prev_stage = 0;
+            return;
+        }
+
+        if stage < 3 {
+            // Back before bedtime (e.g. user shifted bedtime later)
+            self.bedtime_snooze_until = None;
+            self.bedtime_startup_grace_until = None;
+            if self.bedtime_curtain {
+                self.close_bedtime_curtain();
+            }
+        }
+
+        if allow_auto_trigger && !self.overlay_active() && self.popup.is_none() {
+            if stage == 1 && self.bedtime_prev_stage < 1 {
+                self.refresh_audio_state(true);
+                let mode = self.effective_mode();
+                if mode == EffectiveMode::Sound {
+                    self.sound.send(SOUND_BEDTIME_WINDDOWN).unwrap();
+                }
+                self.anim.trigger_milestone(MILESTONE_BEDTIME_WINDDOWN, mode);
+            } else if stage == 2 && self.bedtime_prev_stage < 2 {
+                self.refresh_audio_state(true);
+                let mode = self.effective_mode();
+                if mode == EffectiveMode::Sound {
+                    self.sound.send(SOUND_BEDTIME_LAST_CALL).unwrap();
+                }
+                self.anim
+                    .trigger_milestone(MILESTONE_BEDTIME_LAST_CALL, mode);
+            } else if stage == 3 {
+                let grace_done = self
+                    .bedtime_startup_grace_until
+                    .is_none_or(|until| tick_now >= until);
+                let snooze_done = self
+                    .bedtime_snooze_until
+                    .is_none_or(|until| tick_now >= until);
+                if grace_done && snooze_done {
+                    self.begin_bedtime_curtain(true);
+                }
+            }
+        }
+
+        self.bedtime_prev_stage = stage;
+    }
+
     fn update_timer_cadence(&mut self) {
-        let overlay_animating = if self.rest.is_some() {
-            self.overlay_alpha < 1.0
+        let veil_target = if !self.overlay_active() {
+            if let BedtimePhase::PastBedtime { overdue_secs } = self.bedtime.phase {
+                veil_intensity(overdue_secs)
+            } else {
+                0.0
+            }
         } else {
-            self.overlay_fade_out.is_some()
+            0.0
         };
-        let high = if self.rest.is_some() {
+        let veil_animating = (self.veil_alpha - veil_target).abs() > 0.005;
+        let overlay_animating = if self.overlay_active() {
+            self.overlay_alpha < 1.0
+                || self.snooze_hold_mouse
+                || self.snooze_hold_key
+                || self.snooze_hold_progress > 0.001
+        } else {
+            self.overlay_fade_out.is_some() || veil_animating
+        };
+        let high = if self.bedtime_curtain {
+            overlay_animating
+        } else if self.rest.is_some() {
             // Smooth ring + fade-in
             self.overlay_alpha < 1.0
         } else {
-            self.anim
-                .needs_high_fps(self.worked(), self.hovered, overlay_animating)
+            self.anim.needs_high_fps_with_bedtime(
+                self.worked(),
+                self.hovered,
+                overlay_animating,
+                self.bedtime_visual(now()),
+            )
         };
         self.set_timer_rate(high);
     }
@@ -1951,15 +2696,19 @@ impl App {
             .clamp(0.001, 0.12);
         self.last_frame_tick = tick_now;
 
-        // Handle smooth fade-out of the rest overlay after finishing rest
+        self.update_bedtime(tick_now, true);
+
+        // Handle smooth fade-out of the overlay after finishing rest or snoozing bedtime
         if let Some(mut fade) = self.overlay_fade_out {
             fade.alpha -= dt / 0.19;
             if fade.alpha <= 0.0 {
                 self.overlay_fade_out = None;
-                unsafe {
-                    ShowWindow(self.overlay, SW_HIDE);
+                if !self.overlay_active() {
+                    unsafe {
+                        ShowWindow(self.overlay, SW_HIDE);
+                    }
+                    self.shade = None;
                 }
-                self.shade = None;
             } else {
                 self.overlay_fade_out = Some(fade);
                 if let Some(surface) = self.shade.as_ref() {
@@ -1969,7 +2718,25 @@ impl App {
             }
         }
 
-        if let Some((rest, start)) = self.rest.as_ref() {
+        self.update_veil(dt);
+
+        if self.bedtime_curtain {
+            if self.overlay_alpha < 1.0 {
+                self.overlay_alpha = (self.overlay_alpha + dt / 0.36).min(1.0);
+            }
+            if self.snooze_hold_mouse || self.snooze_hold_key {
+                self.snooze_hold_progress =
+                    (self.snooze_hold_progress + dt / HOLD_CONFIRM_SECS).min(1.0);
+                if self.snooze_hold_progress >= 1.0 {
+                    self.commit_bedtime_snooze();
+                    return;
+                }
+            } else if self.snooze_hold_progress > 0.0 {
+                self.snooze_hold_progress = (self.snooze_hold_progress - dt / 0.22).max(0.0);
+            }
+            self.draw_bedtime_curtain();
+            self.update_timer_cadence();
+        } else if let Some((rest, start)) = self.rest.as_ref() {
             if self.overlay_alpha < 1.0 {
                 self.overlay_alpha = (self.overlay_alpha + dt / 0.24).min(1.0);
             }
@@ -1982,20 +2749,26 @@ impl App {
         } else {
             self.refresh_audio_state(false);
             let worked = self.worked();
-            for (index, threshold) in [
-                (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
-                (MILESTONE_OPTIMAL, WORK),
-                (MILESTONE_GOLDEN_LAST_MIN, GOLDEN_FINALE_START),
-                (MILESTONE_GOLDEN_LAST_30S, GOLDEN_FINAL_30_START),
-                (MILESTONE_OVERDUE, LIMIT),
-            ] {
-                if self.previous_work < threshold && worked >= threshold {
-                    self.refresh_audio_state(true);
-                    let mode = self.effective_mode();
-                    if mode == EffectiveMode::Sound {
-                        self.sound.send(index).unwrap();
+            let suppress_eye_milestones = matches!(
+                self.bedtime.phase,
+                BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
+            );
+            if !suppress_eye_milestones {
+                for (index, threshold) in [
+                    (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
+                    (MILESTONE_OPTIMAL, WORK),
+                    (MILESTONE_GOLDEN_LAST_MIN, GOLDEN_FINALE_START),
+                    (MILESTONE_GOLDEN_LAST_30S, GOLDEN_FINAL_30_START),
+                    (MILESTONE_OVERDUE, LIMIT),
+                ] {
+                    if self.previous_work < threshold && worked >= threshold {
+                        self.refresh_audio_state(true);
+                        let mode = self.effective_mode();
+                        if mode == EffectiveMode::Sound {
+                            self.sound.send(index).unwrap();
+                        }
+                        self.anim.trigger_milestone(index, mode);
                     }
-                    self.anim.trigger_milestone(index, mode);
                 }
             }
             self.previous_work = worked;
@@ -2007,7 +2780,70 @@ impl App {
     fn menu_layout_width(&self) -> f32 {
         self.capsule
             .menu_width(&format!("当前总积分  {}", self.session.score))
-            .max(194.0)
+            .max(198.0)
+    }
+
+    fn menu_has_skip_row(&self) -> bool {
+        self.bedtime_config.enabled && self.bedtime.in_evening_window
+    }
+
+    fn menu_action_count(&self) -> i32 {
+        if self.menu_has_skip_row() { 5 } else { 4 }
+    }
+
+    fn menu_max_selected(&self) -> i32 {
+        1 + self.menu_action_count()
+    }
+
+    fn menu_layout_height(&self) -> f32 {
+        172.0 + self.menu_action_count() as f32 * 27.0 + 6.0
+    }
+
+    fn resize_open_menu_if_needed(&mut self) {
+        let Some(surface) = self.popup.as_ref() else {
+            return;
+        };
+        let target_w = (self.menu_layout_width() * self.scale).round() as i32;
+        let target_h = (self.menu_layout_height() * self.scale).round() as i32;
+        if surface.width == target_w && surface.height == target_h {
+            return;
+        }
+        let mut rect = RECT::default();
+        unsafe {
+            win(GetWindowRect(self.menu, &mut rect));
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            win(GetMonitorInfoW(
+                MonitorFromPoint(
+                    POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                ),
+                &mut monitor,
+            ));
+            let x = rect
+                .left
+                .min(monitor.rcWork.right - target_w)
+                .max(monitor.rcWork.left);
+            let y = rect
+                .top
+                .min(monitor.rcWork.bottom - target_h)
+                .max(monitor.rcWork.top);
+            self.popup = Some(Surface::new(target_w, target_h, self.scale));
+            win(SetWindowPos(
+                self.menu,
+                HWND_TOPMOST,
+                x,
+                y,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE,
+            ));
+        }
     }
 
     fn show_menu(&mut self) -> Result<(), String> {
@@ -2020,10 +2856,12 @@ impl App {
         self.set_hud_visible(false);
         self.startup_enabled = crate::autostart::enabled()?;
         self.refresh_audio_state(true);
+        self.update_bedtime(now(), false);
         self.selected = -1;
         self.hover_segment = -1;
+        self.hover_bedtime_seg = -1;
         let width = self.menu_layout_width();
-        let height = 222.0;
+        let height = self.menu_layout_height();
         self.popup = Some(Surface::new(
             (width * self.scale).round() as i32,
             (height * self.scale).round() as i32,
@@ -2162,7 +3000,15 @@ impl App {
         let seg_w = width - 20.0;
         let seg_h = 26.0;
         if self.selected == 0 {
-            surface.stroke_rounded_rect(seg_x - 1.0, seg_y - 1.0, seg_w + 2.0, seg_h + 2.0, 8.0, 0x4572d8ff, 1.0);
+            surface.stroke_rounded_rect(
+                seg_x - 1.0,
+                seg_y - 1.0,
+                seg_w + 2.0,
+                seg_h + 2.0,
+                8.0,
+                0x4572d8ff,
+                1.0,
+            );
         }
         surface.fill_rounded_rect(seg_x, seg_y, seg_w, seg_h, 7.0, 0xff12141a);
         let each_w = (seg_w - 4.0) / 3.0;
@@ -2209,17 +3055,137 @@ impl App {
         // Subtle divider 2
         surface.rect(10.0, 102.0, width - 20.0, 1.0, 0x1effffff);
 
+        // Bedtime reminder header + status
+        surface.text_aligned(
+            "就寝提醒",
+            "Microsoft YaHei UI",
+            12.0,
+            false,
+            RectF {
+                X: 14.0,
+                Y: 108.0,
+                Width: 72.0,
+                Height: 20.0,
+            },
+            0xffcfd5df,
+            StringAlignmentNear,
+        );
+        let (bed_hint, bed_hint_color) = if !self.bedtime_config.enabled {
+            ("已关闭", 0xff8b92a0)
+        } else if self.bedtime.skipped_tonight {
+            ("今晚跳过", 0xffb6a4d8)
+        } else {
+            ("已开启", Palette::TWILIGHT.accent_text.argb(1.0))
+        };
+        surface.text_aligned(
+            bed_hint,
+            "Microsoft YaHei UI",
+            10.5,
+            false,
+            RectF {
+                X: 84.0,
+                Y: 108.0,
+                Width: width - 98.0,
+                Height: 20.0,
+            },
+            bed_hint_color,
+            StringAlignmentFar,
+        );
+
+        // Bedtime Stepper Pill: [ − | 23:00 | + ]
+        let bed_y = 132.0;
+        if self.selected == 1 {
+            surface.stroke_rounded_rect(
+                seg_x - 1.0,
+                bed_y - 1.0,
+                seg_w + 2.0,
+                seg_h + 2.0,
+                8.0,
+                Palette::TWILIGHT.top.argb(0.45),
+                1.0,
+            );
+        }
+        surface.fill_rounded_rect(seg_x, bed_y, seg_w, seg_h, 7.0, 0xff12141a);
+        let step_w = 36.0;
+        let mid_w = seg_w - 4.0 - step_w * 2.0;
+        let zones = [
+            (seg_x + 2.0, step_w, "−"),
+            (seg_x + 2.0 + step_w, mid_w, ""),
+            (seg_x + 2.0 + step_w + mid_w, step_w, "+"),
+        ];
+        let time_str = self.bedtime_config.format_time();
+        for (idx, (bx, bw, label)) in zones.into_iter().enumerate() {
+            let is_mid = idx == 1;
+            let hovered = self.hover_bedtime_seg == idx as i32;
+            if is_mid && self.bedtime_config.enabled {
+                let fill = if hovered {
+                    Palette::TWILIGHT.mid.argb(0.42)
+                } else {
+                    Palette::TWILIGHT.mid.argb(0.28)
+                };
+                surface.fill_rounded_rect(bx, bed_y + 2.0, bw, seg_h - 4.0, 5.5, fill);
+                surface.stroke_rounded_rect(
+                    bx + 0.5,
+                    bed_y + 2.5,
+                    bw - 1.0,
+                    seg_h - 5.0,
+                    5.5,
+                    Palette::TWILIGHT.top.argb(0.32),
+                    1.0,
+                );
+            } else if hovered {
+                surface.fill_rounded_rect(bx, bed_y + 2.0, bw, seg_h - 4.0, 5.5, 0x16ffffff);
+            }
+            let text = if is_mid { time_str.as_str() } else { label };
+            let fg = if is_mid {
+                if self.bedtime_config.enabled {
+                    0xffffffff
+                } else {
+                    0xff747b8a
+                }
+            } else if hovered {
+                0xffffffff
+            } else {
+                0xff9aa1ad
+            };
+            surface.text(
+                text,
+                "Segoe UI",
+                if is_mid { 12.5 } else { 14.0 },
+                is_mid && self.bedtime_config.enabled,
+                RectF {
+                    X: bx,
+                    Y: bed_y + if is_mid { 0.5 } else { -0.5 },
+                    Width: bw,
+                    Height: seg_h - 2.0,
+                },
+                fg,
+                true,
+            );
+        }
+
+        // Subtle divider 3
+        surface.rect(10.0, 166.0, width - 20.0, 1.0, 0x1effffff);
+
         // Action rows
-        for (index, (text, y)) in [
-            ("重置计时", 108.0),
-            ("重置位置", 135.0),
-            ("开机自启动", 162.0),
-            ("退出", 189.0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let item_id = index as i32 + 1;
+        let has_skip = self.menu_has_skip_row();
+        let mut rows: Vec<(&str, bool, bool)> = Vec::with_capacity(5);
+        if has_skip {
+            let skip_label = if self.bedtime.skipped_tonight {
+                "恢复今晚就寝"
+            } else {
+                "今晚跳过就寝"
+            };
+            rows.push((skip_label, false, false));
+        }
+        rows.push(("重置计时", false, false));
+        rows.push(("重置位置", false, false));
+        rows.push(("开机自启动", true, false));
+        rows.push(("退出", false, true));
+
+        for (index, (text, is_autostart, is_exit)) in rows.into_iter().enumerate() {
+            let y = 172.0 + index as f32 * 27.0;
+            let item_id = index as i32 + 2;
             if self.selected == item_id {
                 surface.fill_rounded_rect(6.0, y, width - 12.0, 26.0, 6.0, 0x22ffffff);
             }
@@ -2234,18 +3200,17 @@ impl App {
                     Width: width - 36.0,
                     Height: 26.0,
                 },
-                if item_id == 4 && self.selected == 4 {
+                if is_exit && self.selected == item_id {
                     0xffff8078
                 } else {
                     0xffe4e8f0
                 },
                 false,
             );
-        }
-
-        if self.startup_enabled {
-            surface.line(13.5, 175.5, 16.5, 178.5, 0xff72d8ff, 1.6);
-            surface.line(16.5, 178.5, 22.0, 171.5, 0xff72d8ff, 1.6);
+            if is_autostart && self.startup_enabled {
+                surface.line(13.5, y + 13.5, 16.5, y + 16.5, 0xff72d8ff, 1.6);
+                surface.line(16.5, y + 16.5, 22.0, y + 9.5, 0xff72d8ff, 1.6);
+            }
         }
 
         let mut rect = RECT::default();
@@ -2270,9 +3235,32 @@ impl App {
         }
     }
 
+    fn menu_bedtime_segment(&self, x: f32, y: f32) -> i32 {
+        let Some(surface) = self.popup.as_ref() else {
+            return -1;
+        };
+        let width = surface.width as f32 / self.scale;
+        let seg_x = 10.0;
+        let seg_w = width - 20.0;
+        let step_w = 36.0;
+        if (130.0..160.0).contains(&y) && (seg_x..seg_x + seg_w).contains(&x) {
+            if x < seg_x + 2.0 + step_w {
+                0
+            } else if x > seg_x + seg_w - 2.0 - step_w {
+                2
+            } else {
+                1
+            }
+        } else {
+            -1
+        }
+    }
+
     fn menu_item(&self, y: f32) -> i32 {
-        if (108.0..216.0).contains(&y) {
-            (((y - 108.0) / 27.0) as i32 + 1).clamp(1, 4)
+        let count = self.menu_action_count();
+        let bottom = 172.0 + count as f32 * 27.0;
+        if (172.0..bottom).contains(&y) {
+            (((y - 172.0) / 27.0) as i32 + 2).clamp(2, 1 + count)
         } else {
             -1
         }
@@ -2289,13 +3277,57 @@ impl App {
         Ok(())
     }
 
+    fn apply_bedtime_config(&mut self, config: BedtimeConfig) -> Result<(), String> {
+        self.bedtime_config = config;
+        config.save()?;
+        let tick_now = now();
+        self.update_bedtime(tick_now, false);
+        self.update_veil(0.0);
+        self.render_work_frame(0.0);
+        self.update_timer_cadence();
+        if self.popup.is_some() {
+            self.resize_open_menu_if_needed();
+            self.draw_menu();
+        }
+        Ok(())
+    }
+
+    fn step_bedtime(&mut self, delta: i32) -> Result<(), String> {
+        let mut cfg = self.bedtime_config;
+        cfg.enabled = true;
+        cfg.step_minutes(delta);
+        self.apply_bedtime_config(cfg)
+    }
+
+    fn toggle_bedtime_enabled(&mut self) -> Result<(), String> {
+        let mut cfg = self.bedtime_config;
+        cfg.enabled = !cfg.enabled;
+        self.apply_bedtime_config(cfg)
+    }
+
+    fn toggle_skip_tonight(&mut self) -> Result<(), String> {
+        let mut cfg = self.bedtime_config;
+        if self.bedtime.skipped_tonight {
+            cfg.skipped_night = None;
+        } else {
+            cfg.skipped_night = Some(self.bedtime.night_id);
+        }
+        self.apply_bedtime_config(cfg)
+    }
+
     fn activate_menu(&mut self, item: i32) -> Result<bool, String> {
+        let has_skip = self.menu_has_skip_row();
         self.hide_menu();
-        match item {
-            1 => self.reset(),
-            2 => self.reset_position()?,
-            3 => crate::autostart::set_enabled(!self.startup_enabled)?,
-            4 => return Ok(false),
+        let offset = if has_skip { 1 } else { 0 };
+        if has_skip && item == 2 {
+            self.toggle_skip_tonight()?;
+            return Ok(true);
+        }
+        match item - offset {
+            2 => self.reset(),
+            3 => self.reset_position()?,
+            4 => crate::autostart::set_enabled(!self.startup_enabled)?,
+            5 => return Ok(false),
             _ => unreachable!("unknown menu action"),
         }
         Ok(true)
@@ -2311,9 +3343,10 @@ impl App {
                 self.hide_menu();
                 self.layout();
             }
+            CLOSE if window == self.overlay && self.bedtime_curtain => self.commit_bedtime_snooze(),
             CLOSE if window == self.overlay && self.rest.is_some() => self.finish_rest(false),
             CLOSE if window == self.menu => self.hide_menu(),
-            WM_LBUTTONDOWN if window == self.monitor && self.rest.is_none() => {
+            WM_LBUTTONDOWN if window == self.monitor && !self.overlay_active() => {
                 self.hide_menu();
                 self.hovered = false;
                 self.anim.clear_hover();
@@ -2353,7 +3386,7 @@ impl App {
             WM_MOUSEMOVE
                 if window == self.monitor
                     && self.drag.is_none()
-                    && self.rest.is_none()
+                    && !self.overlay_active()
                     && self.popup.is_none() =>
             {
                 unsafe {
@@ -2387,6 +3420,8 @@ impl App {
                 }
                 if drag.moved {
                     self.snap()?;
+                } else if self.bedtime.phase.is_past() {
+                    self.begin_bedtime_curtain(false);
                 } else {
                     self.begin_rest();
                 }
@@ -2399,7 +3434,7 @@ impl App {
                 }
             }
             WM_RBUTTONDOWN
-                if window == self.monitor && self.rest.is_none() && self.drag.is_none() =>
+                if window == self.monitor && !self.overlay_active() && self.drag.is_none() =>
             {
                 self.show_menu()?
             }
@@ -2410,10 +3445,57 @@ impl App {
                     self.set_reminder_mode(mode)?;
                     return Ok(true);
                 }
+                let bed_seg = self.menu_bedtime_segment(x, y);
+                if bed_seg >= 0 {
+                    match bed_seg {
+                        0 => self.step_bedtime(-STEP_MINUTES)?,
+                        1 => self.toggle_bedtime_enabled()?,
+                        2 => self.step_bedtime(STEP_MINUTES)?,
+                        _ => (),
+                    }
+                    return Ok(true);
+                }
                 let item = self.menu_item(y);
-                if item > 0 {
+                if item >= 2 {
                     return self.activate_menu(item);
                 }
+            }
+            WM_LBUTTONDOWN if window == self.overlay && self.bedtime_curtain => {
+                if let Some(surface) = self.shade.as_ref() {
+                    let width = surface.width as f32 / self.scale;
+                    let height = surface.height as f32 / self.scale;
+                    let (bx, by, bw, bh) = Self::snooze_button_rect(width, height);
+                    if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
+                        self.snooze_hold_mouse = true;
+                        self.snooze_hover = true;
+                        unsafe {
+                            SetCapture(self.overlay);
+                        }
+                        self.update_timer_cadence();
+                        self.draw_bedtime_curtain();
+                    }
+                }
+            }
+            WM_LBUTTONUP if window == self.overlay && self.bedtime_curtain => {
+                if self.snooze_hold_mouse {
+                    self.snooze_hold_mouse = false;
+                    unsafe {
+                        if GetCapture() == self.overlay {
+                            ReleaseCapture();
+                        }
+                    }
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain();
+                }
+            }
+            CANCEL_DRAG if window == self.overlay && self.bedtime_curtain => {
+                self.snooze_hold_mouse = false;
+                self.update_timer_cadence();
+            }
+            BLUR if window == self.overlay && self.bedtime_curtain => {
+                self.snooze_hold_mouse = false;
+                self.snooze_hold_key = false;
+                self.update_timer_cadence();
             }
             WM_LBUTTONUP if window == self.overlay && self.rest.is_some() => {
                 let width = self.shade.as_ref().unwrap().width as f32 / self.scale;
@@ -2426,16 +3508,21 @@ impl App {
             }
             WM_MOUSEMOVE if window == self.menu && self.popup.is_some() => {
                 let seg = self.menu_segment(x, y);
+                let bed_seg = self.menu_bedtime_segment(x, y);
                 let item = self.menu_item(y);
-                if self.hover_segment != seg || self.selected != item {
+                if self.hover_segment != seg
+                    || self.hover_bedtime_seg != bed_seg
+                    || self.selected != item
+                {
                     self.hover_segment = seg;
+                    self.hover_bedtime_seg = bed_seg;
                     self.selected = item;
                     self.draw_menu();
                 }
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
-                        if seg >= 0 || item > 0 {
+                        if seg >= 0 || bed_seg >= 0 || item >= 2 {
                             IDC_HAND
                         } else {
                             IDC_ARROW
@@ -2450,10 +3537,50 @@ impl App {
                 }
             }
             WM_MOUSELEAVE if window == self.menu && self.popup.is_some() => {
-                if self.hover_segment != -1 || self.selected != -1 {
+                if self.hover_segment != -1 || self.hover_bedtime_seg != -1 || self.selected != -1 {
                     self.hover_segment = -1;
+                    self.hover_bedtime_seg = -1;
                     self.selected = -1;
                     self.draw_menu();
+                }
+            }
+            WM_MOUSEMOVE if window == self.overlay && self.bedtime_curtain => {
+                if let Some(surface) = self.shade.as_ref() {
+                    let width = surface.width as f32 / self.scale;
+                    let height = surface.height as f32 / self.scale;
+                    let (bx, by, bw, bh) = Self::snooze_button_rect(width, height);
+                    let hover = (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y);
+                    if self.snooze_hold_mouse && !hover {
+                        self.snooze_hold_mouse = false;
+                        unsafe {
+                            if GetCapture() == self.overlay {
+                                ReleaseCapture();
+                            }
+                        }
+                        self.update_timer_cadence();
+                    }
+                    unsafe {
+                        SetCursor(LoadCursorW(
+                            null_mut(),
+                            if hover { IDC_HAND } else { IDC_ARROW },
+                        ));
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: window,
+                            dwHoverTime: 0,
+                        });
+                    }
+                    if self.snooze_hover != hover {
+                        self.snooze_hover = hover;
+                        self.draw_bedtime_curtain();
+                    }
+                }
+            }
+            WM_MOUSELEAVE if window == self.overlay && self.bedtime_curtain => {
+                if !self.snooze_hold_mouse && self.snooze_hover {
+                    self.snooze_hover = false;
+                    self.draw_bedtime_curtain();
                 }
             }
             WM_MOUSEMOVE if window == self.overlay && self.rest.is_some() => {
@@ -2482,10 +3609,11 @@ impl App {
                 self.draw_overlay();
             }
             WM_KEYDOWN if window == self.menu && self.popup.is_some() => {
+                let max_sel = self.menu_max_selected();
                 match message.wParam as u16 {
                     VK_ESCAPE => self.hide_menu(),
                     VK_DOWN => {
-                        self.selected = if self.selected >= 4 {
+                        self.selected = if self.selected >= max_sel {
                             0
                         } else {
                             self.selected + 1
@@ -2494,7 +3622,7 @@ impl App {
                     }
                     VK_UP => {
                         self.selected = if self.selected <= 0 {
-                            4
+                            max_sel
                         } else {
                             self.selected - 1
                         };
@@ -2506,14 +3634,46 @@ impl App {
                     VK_LEFT if self.selected == 0 => {
                         self.set_reminder_mode(self.reminder_mode.prev())?;
                     }
+                    VK_RIGHT if self.selected == 1 => {
+                        self.step_bedtime(STEP_MINUTES)?;
+                    }
+                    VK_LEFT if self.selected == 1 => {
+                        self.step_bedtime(-STEP_MINUTES)?;
+                    }
                     VK_RETURN | VK_SPACE => {
                         if self.selected == 0 {
                             self.set_reminder_mode(self.reminder_mode.next())?;
-                        } else if self.selected > 0 {
+                        } else if self.selected == 1 {
+                            self.toggle_bedtime_enabled()?;
+                        } else if self.selected >= 2 {
                             return self.activate_menu(self.selected);
                         }
                     }
                     _ => (),
+                }
+            }
+            WM_KEYDOWN
+                if window == self.overlay
+                    && self.bedtime_curtain
+                    && message.wParam as u16 == VK_SPACE =>
+            {
+                let is_repeat = (message.lParam & (1 << 30)) != 0;
+                let ready = now().saturating_sub(self.curtain_open_ticks) >= 3_000_000;
+                if ready && (!is_repeat || self.snooze_hold_key) {
+                    if !self.snooze_hold_key {
+                        self.snooze_hold_key = true;
+                        self.update_timer_cadence();
+                    }
+                }
+            }
+            WM_KEYUP
+                if window == self.overlay
+                    && self.bedtime_curtain
+                    && message.wParam as u16 == VK_SPACE =>
+            {
+                if self.snooze_hold_key {
+                    self.snooze_hold_key = false;
+                    self.update_timer_cadence();
                 }
             }
             WM_KEYDOWN
@@ -2650,34 +3810,51 @@ pub fn run() -> Result<(), String> {
         // Debug builds expose a taskbar window so desktop automation can inspect the narrow capsule.
         let monitor = window(w!("EyeGuard"), null_mut(), !cfg!(debug_assertions), false);
         let aura = window(w!("EyeGuard — 光效"), null_mut(), true, true);
+        let veil = window(w!("EyeGuard — 夜幕"), null_mut(), true, true);
         let hud = window(w!("EyeGuard — 状态"), monitor, true, true);
         let overlay = window(w!("EyeGuard — 休息"), monitor, false, false);
         let menu = window(w!("EyeGuard — 菜单"), monitor, !cfg!(debug_assertions), false);
         let (sound, receiver) = mpsc::channel::<usize>();
         std::thread::spawn(move || {
-            let tones: [&[(u32, u32)]; 6] = [
+            let tones: [&[(u32, u32)]; 9] = [
                 &[(880, 150)],
                 &[(880, 100), (1100, 100)],
                 &[(1047, 85), (1319, 85), (1568, 120)],
                 &[(1319, 75), (1568, 100)],
                 &[(440, 300)],
                 &[(1000, 400)],
+                // Descending soft lullaby intervals for bedtime wind-down / last call / curtain
+                &[(659, 120), (523, 180)],
+                &[(659, 100), (587, 100), (523, 180)],
+                &[(523, 130), (440, 130), (392, 240)],
             ];
             for kind in receiver {
-                for &(frequency, duration) in tones[kind] {
-                    Beep(frequency, duration);
+                if let Some(seq) = tones.get(kind) {
+                    for &(frequency, duration) in *seq {
+                        Beep(frequency, duration);
+                    }
                 }
             }
         });
         let tick = now();
+        let bedtime_config = BedtimeConfig::load();
+        let bedtime = bedtime_config.evaluate(LocalClock::now());
+        let bedtime_prev_stage = App::bedtime_stage_code(bedtime.phase);
+        let bedtime_startup_grace_until = if bedtime.phase.is_past() {
+            Some(tick + 3 * 10_000_000)
+        } else {
+            None
+        };
         let mut app = App {
             monitor,
             aura,
+            veil,
             hud,
             overlay,
             menu,
             capsule: Surface::new(14, 160, 1.0),
             aura_surface: Surface::new(1, 1, 1.0),
+            veil_surface: None,
             hud_surface: Surface::new(1, 1, 1.0),
             shade: None,
             popup: None,
@@ -2691,6 +3868,23 @@ pub fn run() -> Result<(), String> {
             scale: 1.0,
             session: Session::default(),
             rest: None,
+            bedtime_config,
+            bedtime,
+            bedtime_night_id: Some(bedtime.night_id),
+            bedtime_prev_stage,
+            bedtime_curtain: false,
+            bedtime_snooze_until: None,
+            bedtime_snooze_duration: FIRST_SNOOZE_SECS,
+            bedtime_snooze_count: 0,
+            bedtime_startup_grace_until,
+            curtain_open_ticks: 0,
+            snooze_hold_mouse: false,
+            snooze_hold_key: false,
+            snooze_hold_progress: 0.0,
+            snooze_hover: false,
+            veil_shown: false,
+            veil_alpha: 0.0,
+            veil_presented_alpha: 0,
             overlay_alpha: 0.0,
             overlay_fade_out: None,
             started: tick,
@@ -2703,6 +3897,7 @@ pub fn run() -> Result<(), String> {
             high_fps: false,
             selected: -1,
             hover_segment: -1,
+            hover_bedtime_seg: -1,
             startup_enabled: false,
             reminder_mode: ReminderMode::load(),
             system_muted: crate::audio::is_system_muted(),
@@ -2737,6 +3932,7 @@ pub fn run() -> Result<(), String> {
         DestroyWindow(menu);
         DestroyWindow(overlay);
         DestroyWindow(hud);
+        DestroyWindow(veil);
         DestroyWindow(aura);
         DestroyWindow(monitor);
         drop(app);
@@ -2865,6 +4061,7 @@ mod tests {
             );
             surface.stroke_ellipse(80.0, 90.0, 50.0, 75.0, Palette::RED.glow.argb(0.5), 2.2);
             surface.draw_arc(20.0, 20.0, 100.0, 100.0, -90.0, 240.0, Palette::GOLD.top.argb(0.8), 3.0);
+            surface.draw_crescent_moon(110.0, 120.0, 22.0);
             surface.line(12.0, 140.0, 18.0, 146.0, 0xff72d8ff, 1.6);
             surface.text_aligned(
                 "18:42",

@@ -3,6 +3,7 @@
 mod anim;
 mod audio;
 mod autostart;
+mod bedtime;
 mod model;
 mod native;
 
