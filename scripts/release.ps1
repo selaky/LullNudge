@@ -1,0 +1,68 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Version,
+    [switch]$NoPush
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path $PSScriptRoot -Parent
+Set-Location $repoRoot
+
+$cleanVersion = $Version.Trim().TrimStart('v', 'V')
+if ($cleanVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid version '$Version'. Expected semantic version such as 1.0.1 or v1.0.1."
+}
+$tag = "v$cleanVersion"
+
+$branch = (git rev-parse --abbrev-ref HEAD).Trim()
+if ($branch -ne 'main') {
+    throw "Please release from the 'main' branch (current branch: '$branch')."
+}
+
+$status = git status --porcelain
+if ($status) {
+    throw "Working tree has uncommitted changes. Commit or stash them before releasing."
+}
+
+$existingLocal = git tag -l $tag
+if ($existingLocal) {
+    throw "Git tag '$tag' already exists locally."
+}
+
+$cargoPath = Join-Path $repoRoot 'Cargo.toml'
+$cargoContent = [System.IO.File]::ReadAllText($cargoPath)
+$updatedCargo = [regex]::Replace(
+    $cargoContent,
+    '(?m)^(version\s*=\s*")[^"]+(")',
+    "`${1}$cleanVersion`${2}",
+    1
+)
+if ($updatedCargo -eq $cargoContent) {
+    throw "Cargo.toml is already at version $cleanVersion or version field was not found."
+}
+[System.IO.File]::WriteAllText($cargoPath, $updatedCargo, (New-Object System.Text.UTF8Encoding($false)))
+
+$env:RUSTUP_HOME = Join-Path $repoRoot '.tools\rustup'
+$env:CARGO_HOME = Join-Path $repoRoot '.tools\cargo'
+$env:PATH = (Join-Path $env:RUSTUP_HOME 'toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin') + ';' + $env:PATH
+
+& '.\.tools\cargo\bin\cargo.exe' check --offline
+if ($LASTEXITCODE -ne 0) { throw 'cargo check failed while updating Cargo.lock.' }
+
+& '.\.tools\cargo\bin\cargo.exe' test --locked
+if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed; release aborted.' }
+
+git add Cargo.toml Cargo.lock
+git commit -m "Release $tag"
+if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
+
+git tag -a $tag -m "LullNudge $tag"
+if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
+
+if ($NoPush) {
+    Write-Host "Prepared release commit and tag $tag locally (skipped push due to -NoPush)."
+} else {
+    git push origin main $tag
+    if ($LASTEXITCODE -ne 0) { throw 'git push failed.' }
+    Write-Host "Pushed main and $tag. GitHub Actions will build and publish the release shortly."
+}

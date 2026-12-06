@@ -19,6 +19,7 @@ use crate::{
     autostart,
     bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
     model::{BONUS, LIMIT, Rest, Session, WORK},
+    updater,
 };
 use std::{
     ffi::OsStr,
@@ -26,9 +27,10 @@ use std::{
         ffi::OsStrExt,
         io::{FromRawHandle, OwnedHandle},
     },
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
     Win32::{
@@ -52,6 +54,7 @@ const CLOSE: u32 = WM_APP + 2;
 const BLUR: u32 = WM_APP + 3;
 const CANCEL_DRAG: u32 = WM_APP + 4;
 const AUTOSTART_COMPLETED: u32 = WM_APP + 5;
+const UPDATE_COMPLETED: u32 = WM_APP + 6;
 
 struct Drag {
     start: POINT,
@@ -92,6 +95,18 @@ pub fn report_error(error: &str) {
             wide(message).as_ptr(),
             w!("LullNudge — 程序发生错误"),
             MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+pub(super) fn show_update_error(error: &str) {
+    let message = format!("{error}\n\n可稍后在右键菜单中点击重试。");
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(message).as_ptr(),
+            w!("LullNudge — 更新失败"),
+            MB_OK | MB_ICONWARNING,
         );
     }
 }
@@ -153,6 +168,9 @@ struct App {
     hover_segment: Option<ReminderMode>,
     hover_bedtime_seg: Option<BedtimeSegment>,
     autostart: autostart::Worker,
+    updater: updater::Worker,
+    next_update_check: u64,
+    restart_after_exit: Option<PathBuf>,
     reminder_mode: ReminderMode,
     system_muted: bool,
     last_audio_check: u64,
@@ -253,6 +271,11 @@ impl App {
             .clamp(0.001, 0.12);
         self.last_frame_tick = tick_now;
 
+        if tick_now >= self.next_update_check {
+            self.next_update_check = tick_now + updater::PERIODIC_CHECK_INTERVAL_TICKS;
+            self.updater.check(false);
+        }
+
         self.update_bedtime(tick_now, true);
 
         if self.tick_overlay(tick_now, dt) {
@@ -306,6 +329,7 @@ impl App {
         match message.message {
             WM_TIMER if window == self.monitor => self.tick(),
             AUTOSTART_COMPLETED if window == self.monitor => self.autostart_completed(),
+            UPDATE_COMPLETED if window == self.monitor => return self.update_completed(),
             LAYOUT if window == self.monitor => {
                 if self.drag.is_some() {
                     self.pending_layout = true;
@@ -477,17 +501,47 @@ impl Drop for WindowClass {
     }
 }
 
+fn acquire_instance_mutex(relaunched: bool) -> Result<Option<OwnedHandle>, String> {
+    let attempts = if relaunched { 25 } else { 1 };
+    for attempt in 0..attempts {
+        unsafe {
+            let mutex = CreateMutexW(null(), 0, w!("Local\\LullNudge.Native"));
+            if mutex.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+            let handle = OwnedHandle::from_raw_handle(mutex);
+            if !already_running {
+                return Ok(Some(handle));
+            }
+            drop(handle);
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(None)
+}
+
 pub fn run() -> Result<(), String> {
+    let relaunched = std::env::args_os().any(|arg| arg == "--updated");
+    let Some(instance_mutex) = acquire_instance_mutex(relaunched)? else {
+        return Ok(());
+    };
+    let restart_exe = run_session()?;
+    // Release the single-instance mutex before launching the updated executable.
+    drop(instance_mutex);
+    if let Some(exe) = restart_exe {
+        std::process::Command::new(&exe)
+            .arg("--updated")
+            .spawn()
+            .map_err(|e| format!("更新已完成，但重新启动失败：{e}"))?;
+    }
+    Ok(())
+}
+
+fn run_session() -> Result<Option<PathBuf>, String> {
     unsafe {
-        let mutex = CreateMutexW(null(), 0, w!("Local\\LullNudge.Native"));
-        if mutex.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-        let _mutex = OwnedHandle::from_raw_handle(mutex);
-        if already_running {
-            return Ok(());
-        }
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -534,6 +588,9 @@ pub fn run() -> Result<(), String> {
         let notify_hwnd = monitor.0 as usize;
         let autostart = autostart::Worker::start(move || {
             PostMessageW(notify_hwnd as HWND, AUTOSTART_COMPLETED, 0, 0);
+        });
+        let updater = updater::Worker::start(move || {
+            PostMessageW(notify_hwnd as HWND, UPDATE_COMPLETED, 0, 0);
         });
         let bedtime_prev_stage = App::bedtime_stage_code(bedtime.phase);
         let bedtime_startup_grace_until = if bedtime.phase.is_past() {
@@ -598,6 +655,9 @@ pub fn run() -> Result<(), String> {
             hover_segment: None,
             hover_bedtime_seg: None,
             autostart,
+            updater,
+            next_update_check: tick + updater::STARTUP_CHECK_DELAY_TICKS,
+            restart_after_exit: None,
             reminder_mode: ReminderMode::load(),
             system_muted: crate::audio::is_system_muted(),
             last_audio_check: tick,
@@ -618,10 +678,10 @@ pub fn run() -> Result<(), String> {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             if status == 0 {
-                return Ok(());
+                return Ok(app.restart_after_exit.take());
             }
             match app.event(&message) {
-                Ok(false) => return Ok(()),
+                Ok(false) => return Ok(app.restart_after_exit.take()),
                 Ok(true) => (),
                 Err(error) => report_error(&error),
             }

@@ -6,6 +6,7 @@ mod autostart;
 mod bedtime;
 mod model;
 mod native;
+mod updater;
 
 fn main() {
     std::panic::set_hook(Box::new(|panic| native::report_error(&panic.to_string())));

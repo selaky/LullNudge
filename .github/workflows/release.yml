@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $cargo = Get-Content -Raw -Path Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml"
+          }
+          $expected = "v$($Matches[1])"
+          if ($tag -ne $expected) {
+            throw "Tag '$tag' does not match Cargo.toml version '$expected'."
+          }
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Configure GNU linker and windres on PATH
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $rustlibBin = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin'
+          if (Test-Path (Join-Path $rustlibBin 'rust-lld.exe')) {
+            Write-Host "Using rust-lld from $rustlibBin"
+            Add-Content -Path $env:GITHUB_PATH -Value $rustlibBin
+          }
+          if (Get-Command windres -ErrorAction SilentlyContinue) {
+            Write-Host "windres found: $((Get-Command windres).Source)"
+            exit 0
+          }
+          $candidates = @(
+            'C:\msys64\mingw64\bin',
+            'C:\msys64\ucrt64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin',
+            'C:\Strawberry\c\bin'
+          )
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir 'windres.exe')) {
+              Write-Host "Using windres from $dir"
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              exit 0
+            }
+          }
+          throw "windres.exe was not found on the runner."
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare release artifacts
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = 'dist\LullNudge.exe'
+          Copy-Item -LiteralPath 'target\release\lull-nudge.exe' -Destination $exe -Force
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'dist\LullNudge.exe.sha256'), "$hash  LullNudge.exe`n")
+          Get-Item $exe, 'dist\LullNudge.exe.sha256' | Format-Table Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LullNudge-windows-x64
+          path: |
+            dist/LullNudge.exe
+            dist/LullNudge.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 --clobber
+          } else {
+            gh release create $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 `
+              --title "LullNudge $tag" `
+              --generate-notes
+          }

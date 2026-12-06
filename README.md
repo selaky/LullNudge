@@ -18,6 +18,11 @@
 - “重置计时”保留积分和休息轮次。退出后再启动，积分和轮次归零。
 - 计时使用电脑的实际唤醒时长，睡眠期间暂停。系统繁忙时不会因漏掉定时回调而少计时间。
 
+## 自动检查更新
+
+- 程序启动约 10 秒后会在后台静默检查一次 GitHub Releases（之后每 12 小时检查一次），全程通过 Windows 原生 WinHTTP 走系统代理，不弹窗打扰。
+- 右键菜单内提供「检查更新」（并显示当前版本号）；发现新版本时变为高亮的「更新到 vX.Y.Z」，点击后自动下载、校验 SHA-256、原地替换程序并无缝重启，个人设置与开机自启均会保留。
+
 ## 开机自启动
 
 右键菜单中的“开机自启动”带勾表示已开启，再点一次关闭。设置在下次登录 Windows 时生效，退出当前程序不改变这项设置。
@@ -38,6 +43,7 @@ Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Window
 - `src/anim.rs`：光影动画引擎、色彩平滑过渡、探头/涟漪/粒子物理与超时三阶段状态机。
 - `src/native/`：原生界面与消息循环模块（`mod.rs` 窗口与事件分发、`gdi.rs` GDI+ 与资源封装、`geometry.rs` 显示器与停靠几何、`widget.rs` 液态玻璃胶囊/光效层/悬停卡片、`overlay.rs` 全屏休息遮罩/就寝幕布/夜幕、`menu.rs` 右键菜单）。
 - `src/autostart.rs`：通过系统服务读写自启项并检查生效结果。
+- `src/updater.rs`：基于 WinHTTP 的 GitHub Releases 自动检查、SHA-256 校验与原地替换重启。
 - 原 Python 版归档在 Git 标签 `python-original` 中。
 
 构建工具链放在项目的 `.tools` 目录，使用 `scripts/build.ps1` 构建，输出 `release/LullNudge.exe`。构建还需将 GNU `windres`（随 MinGW-w64 或 w64devkit 提供）加入 `PATH`。
@@ -55,7 +61,19 @@ Invoke-WebRequest 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gn
 .\scripts\build.ps1
 ```
 
-之后直接运行 `scripts/build.ps1`。积分与吸附位置检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
+之后直接运行 `scripts/build.ps1`。如需在本机一键编译、替换已安装程序并立即重启，直接运行：
+
+```powershell
+.\scripts\install.ps1
+```
+
+发布新版本到 GitHub Releases（自动递增 `Cargo.toml` / `Cargo.lock` 版本号、运行测试、打 `vX.Y.Z` 标签并推送，触发 GitHub Actions 云端打包发布）：
+
+```powershell
+.\scripts\release.ps1 1.0.1
+```
+
+积分与吸附位置检查可运行 `.tools/cargo/bin/cargo.exe test`。调试构建在任务栏显示检查窗口，发布构建保持悬浮窗形态。
 
 部署后，分别从工具环境和文件资源管理器启动程序，切换右键菜单中的自启开关，并核对 Windows 启动项清单是否同步增删：
 

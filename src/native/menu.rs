@@ -1,9 +1,10 @@
-use super::{App, BLUR, CLOSE, gdi::Surface, now, report_error, win};
+use super::{App, BLUR, CLOSE, gdi::Surface, now, report_error, show_update_error, win};
 use crate::{
     anim::Palette,
     audio::{EffectiveMode, ReminderMode},
     autostart::State as StartupState,
     bedtime::{BedtimeConfig, BedtimeSnapshot, STEP_MINUTES},
+    updater::{CURRENT_VERSION, PollOutcome, State as UpdateState},
 };
 use std::result::Result::Ok;
 use std::{mem::size_of, ptr::null_mut};
@@ -28,6 +29,7 @@ pub(super) enum MenuAction {
     ResetTimer,
     ResetPosition,
     Autostart,
+    Update,
     Exit,
 }
 
@@ -79,6 +81,7 @@ impl MenuModel {
                     MenuAction::ResetTimer,
                     MenuAction::ResetPosition,
                     MenuAction::Autostart,
+                    MenuAction::Update,
                     MenuAction::Exit,
                 ])
                 .enumerate()
@@ -195,7 +198,7 @@ impl App {
     fn menu_layout_width(&self) -> f32 {
         self.capsule
             .menu_width(&format!("当前总积分  {}", self.session.score))
-            .max(198.0)
+            .max(210.0)
     }
 
     pub(super) fn sync_open_menu_bedtime(&mut self) {
@@ -329,6 +332,29 @@ impl App {
         if let Some(err) = error {
             report_error(&err);
         }
+    }
+
+    pub(super) fn update_completed(&mut self) -> Result<bool, String> {
+        let outcome = self.updater.poll();
+        match outcome {
+            PollOutcome::Restart(exe_path) => {
+                self.hide_menu();
+                self.restart_after_exit = Some(exe_path);
+                return Ok(false);
+            }
+            PollOutcome::Error(err) => {
+                if self.popup.is_some() {
+                    self.draw_menu();
+                }
+                show_update_error(&err);
+            }
+            PollOutcome::None => {
+                if self.popup.is_some() {
+                    self.draw_menu();
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn hide_menu(&mut self) {
@@ -597,14 +623,105 @@ impl App {
 
         // Action rows
         for row in &self.menu_model.rows {
-            let text = match row.action {
+            let (text, color, hint, check, dot) = match row.action {
                 MenuAction::ReminderMode | MenuAction::BedtimeTime => continue,
-                MenuAction::SkipTonight => "今晚跳过就寝",
-                MenuAction::ResumeTonight => "恢复今晚就寝",
-                MenuAction::ResetTimer => "重置计时",
-                MenuAction::ResetPosition => "重置位置",
-                MenuAction::Autostart => "开机自启动",
-                MenuAction::Exit => "退出",
+                MenuAction::SkipTonight => ("今晚跳过就寝".to_owned(), 0xffe4e8f0, None, false, None),
+                MenuAction::ResumeTonight => {
+                    ("恢复今晚就寝".to_owned(), 0xffe4e8f0, None, false, None)
+                }
+                MenuAction::ResetTimer => ("重置计时".to_owned(), 0xffe4e8f0, None, false, None),
+                MenuAction::ResetPosition => ("重置位置".to_owned(), 0xffe4e8f0, None, false, None),
+                MenuAction::Autostart => {
+                    let (color, hint, check) = match self.autostart.state() {
+                        StartupState::Loading => {
+                            (0xff8b92a0, Some(("读取中…".to_owned(), 0xff8b92a0)), false)
+                        }
+                        StartupState::Applying => {
+                            (0xff8b92a0, Some(("应用中…".to_owned(), 0xff8b92a0)), false)
+                        }
+                        StartupState::Ready(enabled) => (0xffe4e8f0, None, enabled),
+                        StartupState::Unavailable => {
+                            (0xff9aa1ad, Some(("不可用".to_owned(), 0xffd6a36c)), false)
+                        }
+                    };
+                    ("开机自启动".to_owned(), color, hint, check, None)
+                }
+                MenuAction::Update => match self.updater.state() {
+                    UpdateState::Idle | UpdateState::UpToDate { manual: false } => (
+                        "检查更新".to_owned(),
+                        0xffe4e8f0,
+                        Some((format!("v{CURRENT_VERSION}"), 0xff7e8694)),
+                        false,
+                        None,
+                    ),
+                    UpdateState::Checking { .. } => (
+                        "检查更新".to_owned(),
+                        0xff8b92a0,
+                        Some(("检查中…".to_owned(), 0xff8b92a0)),
+                        false,
+                        None,
+                    ),
+                    UpdateState::UpToDate { manual: true } => (
+                        "检查更新".to_owned(),
+                        0xffe4e8f0,
+                        Some(("已是最新".to_owned(), 0xff72d8ff)),
+                        false,
+                        None,
+                    ),
+                    UpdateState::Available(info) => (
+                        format!("更新到 v{}", info.version),
+                        0xffa6ebff,
+                        Some(("点击更新".to_owned(), 0xff72d8ff)),
+                        false,
+                        Some(0xff72d8ff),
+                    ),
+                    UpdateState::Updating(ver) => (
+                        format!("更新到 v{ver}"),
+                        0xff8b92a0,
+                        Some(("下载中…".to_owned(), 0xff72d8ff)),
+                        false,
+                        Some(0xff72d8ff),
+                    ),
+                    UpdateState::ReadyToRestart(_) => (
+                        "正在重启…".to_owned(),
+                        0xff72d8ff,
+                        None,
+                        false,
+                        Some(0xff72d8ff),
+                    ),
+                    UpdateState::NoRelease => (
+                        "检查更新".to_owned(),
+                        0xffe4e8f0,
+                        Some(("暂无发布".to_owned(), 0xff9aa1ad)),
+                        false,
+                        None,
+                    ),
+                    UpdateState::CheckFailed(_) => (
+                        "检查更新".to_owned(),
+                        0xffe4e8f0,
+                        Some(("检查失败".to_owned(), 0xffd6a36c)),
+                        false,
+                        None,
+                    ),
+                    UpdateState::UpdateFailed(info, _) => (
+                        format!("重试 v{}", info.version),
+                        0xffe4e8f0,
+                        Some(("更新失败".to_owned(), 0xffd6a36c)),
+                        false,
+                        Some(0xffd6a36c),
+                    ),
+                },
+                MenuAction::Exit => (
+                    "退出".to_owned(),
+                    if self.selected == Some(MenuAction::Exit) {
+                        0xffff8078
+                    } else {
+                        0xffe4e8f0
+                    },
+                    None,
+                    false,
+                    None,
+                ),
             };
             let selected = self.selected == Some(row.action);
             let bounds = row.bounds(width);
@@ -613,18 +730,8 @@ impl App {
             if selected {
                 surface.fill_rounded_rect(bounds.X, y, bounds.Width, h, 6.0, 0x22ffffff);
             }
-            let (color, hint, check) = match row.action {
-                MenuAction::Autostart => match self.autostart.state() {
-                    StartupState::Loading => (0xff8b92a0, Some(("读取中…", 0xff8b92a0)), false),
-                    StartupState::Applying => (0xff8b92a0, Some(("应用中…", 0xff8b92a0)), false),
-                    StartupState::Ready(enabled) => (0xffe4e8f0, None, enabled),
-                    StartupState::Unavailable => (0xff9aa1ad, Some(("不可用", 0xffd6a36c)), false),
-                },
-                MenuAction::Exit if selected => (0xffff8078, None, false),
-                _ => (0xffe4e8f0, None, false),
-            };
             surface.text(
-                text,
+                &text,
                 "Microsoft YaHei UI",
                 12.5,
                 false,
@@ -637,25 +744,27 @@ impl App {
                 color,
                 false,
             );
-            if let Some((text, color)) = hint {
+            if let Some((hint_text, hint_color)) = hint {
                 surface.text_aligned(
-                    text,
+                    &hint_text,
                     "Microsoft YaHei UI",
                     10.5,
                     false,
                     RectF {
-                        X: 110.0,
+                        X: 112.0,
                         Y: y,
-                        Width: width - 124.0,
+                        Width: width - 126.0,
                         Height: h,
                     },
-                    color,
+                    hint_color,
                     StringAlignmentFar,
                 );
             }
             if check {
                 surface.line(13.5, y + 13.5, 16.5, y + 16.5, 0xff72d8ff, 1.6);
                 surface.line(16.5, y + 16.5, 22.0, y + 9.5, 0xff72d8ff, 1.6);
+            } else if let Some(dot_color) = dot {
+                surface.ellipse(14.5, y + (h - 6.0) * 0.5, 6.0, 6.0, dot_color);
             }
         }
 
@@ -717,6 +826,22 @@ impl App {
                 StartupState::Ready(_) => {
                     self.hide_menu();
                     self.autostart.toggle();
+                }
+            },
+            MenuAction::Update => match self.updater.state() {
+                UpdateState::Checking { .. }
+                | UpdateState::Updating(_)
+                | UpdateState::ReadyToRestart(_) => (),
+                UpdateState::Available(_) | UpdateState::UpdateFailed(_, _) => {
+                    self.updater.install();
+                    self.draw_menu();
+                }
+                UpdateState::Idle
+                | UpdateState::UpToDate { .. }
+                | UpdateState::NoRelease
+                | UpdateState::CheckFailed(_) => {
+                    self.updater.check(true);
+                    self.draw_menu();
                 }
             },
             MenuAction::SkipTonight | MenuAction::ResumeTonight => {
@@ -809,6 +934,12 @@ impl App {
                         self.autostart.state(),
                         StartupState::Ready(_) | StartupState::Unavailable
                     ),
+                    Some(MenuAction::Update) => !matches!(
+                        self.updater.state(),
+                        UpdateState::Checking { .. }
+                            | UpdateState::Updating(_)
+                            | UpdateState::ReadyToRestart(_)
+                    ),
                     Some(_) => true,
                     None => mode.is_some() || segment.is_some(),
                 };
@@ -896,6 +1027,7 @@ mod tests {
                     ResetTimer,
                     ResetPosition,
                     Autostart,
+                    Update,
                     Exit,
                 ][..],
             ),
@@ -908,6 +1040,7 @@ mod tests {
                     ResetTimer,
                     ResetPosition,
                     Autostart,
+                    Update,
                     Exit,
                 ][..],
             ),
@@ -920,6 +1053,7 @@ mod tests {
                     ResetTimer,
                     ResetPosition,
                     Autostart,
+                    Update,
                     Exit,
                 ][..],
             ),
@@ -931,6 +1065,7 @@ mod tests {
                     ResetTimer,
                     ResetPosition,
                     Autostart,
+                    Update,
                     Exit,
                 ][..],
             ),
