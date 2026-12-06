@@ -7,7 +7,8 @@ mod widget;
 use self::{
     gdi::{GdiPlus, Surface},
     geometry::{Dock, monitor_at},
-    overlay::OverlayFadeOut,
+    menu::{BedtimeSegment, MenuAction, MenuModel},
+    overlay::{Overlay, OverlayFadeOut},
 };
 use crate::{
     anim::{
@@ -15,6 +16,7 @@ use crate::{
         MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
     },
     audio::{EffectiveMode, ReminderMode},
+    autostart,
     bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
     model::{BONUS, LIMIT, Rest, Session, WORK},
 };
@@ -49,6 +51,7 @@ const LAYOUT: u32 = WM_APP + 1;
 const CLOSE: u32 = WM_APP + 2;
 const BLUR: u32 = WM_APP + 3;
 const CANCEL_DRAG: u32 = WM_APP + 4;
+const AUTOSTART_COMPLETED: u32 = WM_APP + 5;
 
 struct Drag {
     start: POINT,
@@ -104,7 +107,7 @@ struct App {
     aura_surface: Surface,
     veil_surface: Option<Surface>,
     hud_surface: Surface,
-    shade: Option<Surface>,
+    shade: Option<Overlay>,
     popup: Option<Surface>,
     home_position: POINT,
     position: POINT,
@@ -112,6 +115,7 @@ struct App {
     aura_rect: RECT,
     dock: Dock,
     drag: Option<Drag>,
+    pending_layout: bool,
     desktop: RECT,
     scale: f32,
     session: Session,
@@ -126,8 +130,8 @@ struct App {
     bedtime_snooze_count: u32,
     bedtime_startup_grace_until: Option<u64>,
     curtain_open_ticks: u64,
+    snooze_hold_started: Option<u64>,
     snooze_hold_mouse: bool,
-    snooze_hold_key: bool,
     snooze_hold_progress: f32,
     snooze_hover: bool,
     veil_shown: bool,
@@ -143,10 +147,12 @@ struct App {
     aura_shown: bool,
     hud_shown: bool,
     high_fps: bool,
-    selected: i32,
-    hover_segment: i32,
-    hover_bedtime_seg: i32,
-    startup_enabled: bool,
+    menu_model: MenuModel,
+    selected: Option<MenuAction>,
+    menu_keyboard_selection: bool,
+    hover_segment: Option<ReminderMode>,
+    hover_bedtime_seg: Option<BedtimeSegment>,
+    autostart: autostart::Worker,
     reminder_mode: ReminderMode,
     system_muted: bool,
     last_audio_check: u64,
@@ -187,6 +193,7 @@ impl App {
     }
 
     fn layout(&mut self) {
+        self.pending_layout = false;
         self.hovered = false;
         self.anim.clear_hover();
         self.set_hud_visible(false);
@@ -219,8 +226,7 @@ impl App {
     fn update_timer_cadence(&mut self) {
         let overlay_animating = if self.overlay_active() {
             self.overlay_alpha < 1.0
-                || self.snooze_hold_mouse
-                || self.snooze_hold_key
+                || self.snooze_hold_started.is_some()
                 || self.snooze_hold_progress > 0.001
         } else {
             self.overlay_fade_out.is_some() || self.veil_animating()
@@ -253,7 +259,11 @@ impl App {
             return;
         }
 
+        let previous_mode = self.effective_mode();
         self.refresh_audio_state(false);
+        if self.popup.is_some() && self.effective_mode() != previous_mode {
+            self.draw_menu();
+        }
         let worked = self.worked();
         let suppress_eye_milestones = matches!(
             self.bedtime.phase,
@@ -284,20 +294,25 @@ impl App {
 
     fn event(&mut self, message: &MSG) -> Result<bool, String> {
         let window = message.hwnd;
-        let x = (message.lParam as u16 as i16) as f32 / self.scale;
-        let y = ((message.lParam >> 16) as u16 as i16) as f32 / self.scale;
         if window == self.menu {
+            let x = (message.lParam as u16 as i16) as f32 / self.scale;
+            let y = ((message.lParam >> 16) as u16 as i16) as f32 / self.scale;
             return self.menu_event(message, x, y);
         }
         if window == self.overlay {
-            self.overlay_event(message, x, y);
+            self.overlay_event(message);
             return Ok(true);
         }
         match message.message {
             WM_TIMER if window == self.monitor => self.tick(),
-            LAYOUT if window == self.monitor && self.drag.is_none() => {
-                self.hide_menu();
-                self.layout();
+            AUTOSTART_COMPLETED if window == self.monitor => self.autostart_completed(),
+            LAYOUT if window == self.monitor => {
+                if self.drag.is_some() {
+                    self.pending_layout = true;
+                } else {
+                    self.hide_menu();
+                    self.layout();
+                }
             }
             _ if window == self.monitor => self.widget_event(message)?,
             _ => (),
@@ -323,7 +338,7 @@ unsafe extern "system" fn window_proc(
                 PostMessageW(window, BLUR, wparam, 0);
                 0
             }
-            WM_CAPTURECHANGED => {
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
                 PostMessageW(window, CANCEL_DRAG, 0, 0);
                 0
             }
@@ -516,6 +531,10 @@ pub fn run() -> Result<(), String> {
         let tick = now();
         let bedtime_config = BedtimeConfig::load();
         let bedtime = bedtime_config.evaluate(LocalClock::now());
+        let notify_hwnd = monitor.0 as usize;
+        let autostart = autostart::Worker::start(move || {
+            PostMessageW(notify_hwnd as HWND, AUTOSTART_COMPLETED, 0, 0);
+        });
         let bedtime_prev_stage = App::bedtime_stage_code(bedtime.phase);
         let bedtime_startup_grace_until = if bedtime.phase.is_past() {
             Some(tick + 3 * 10_000_000)
@@ -541,6 +560,7 @@ pub fn run() -> Result<(), String> {
             aura_rect: RECT::default(),
             dock: Dock::load(),
             drag: None,
+            pending_layout: false,
             desktop: RECT::default(),
             scale: 1.0,
             session: Session::default(),
@@ -555,8 +575,8 @@ pub fn run() -> Result<(), String> {
             bedtime_snooze_count: 0,
             bedtime_startup_grace_until,
             curtain_open_ticks: 0,
+            snooze_hold_started: None,
             snooze_hold_mouse: false,
-            snooze_hold_key: false,
             snooze_hold_progress: 0.0,
             snooze_hover: false,
             veil_shown: false,
@@ -572,10 +592,12 @@ pub fn run() -> Result<(), String> {
             aura_shown: false,
             hud_shown: false,
             high_fps: false,
-            selected: -1,
-            hover_segment: -1,
-            hover_bedtime_seg: -1,
-            startup_enabled: false,
+            menu_model: MenuModel::new(bedtime_config, bedtime),
+            selected: None,
+            menu_keyboard_selection: false,
+            hover_segment: None,
+            hover_bedtime_seg: None,
+            autostart,
             reminder_mode: ReminderMode::load(),
             system_muted: crate::audio::is_system_muted(),
             last_audio_check: tick,
@@ -583,6 +605,7 @@ pub fn run() -> Result<(), String> {
             sound,
         };
         app.layout();
+        app.autostart.refresh();
         ShowWindow(monitor.0, SW_SHOWNOACTIVATE);
         if SetTimer(monitor.0, 1, 1000, None) == 0 {
             return Err(std::io::Error::last_os_error().to_string());

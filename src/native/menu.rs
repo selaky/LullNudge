@@ -1,8 +1,9 @@
-use super::{App, BLUR, CLOSE, gdi::Surface, now, win};
+use super::{App, BLUR, CLOSE, gdi::Surface, now, report_error, win};
 use crate::{
     anim::Palette,
     audio::{EffectiveMode, ReminderMode},
-    bedtime::{BedtimeConfig, STEP_MINUTES},
+    autostart::State as StartupState,
+    bedtime::{BedtimeConfig, BedtimeSnapshot, STEP_MINUTES},
 };
 use std::result::Result::Ok;
 use std::{mem::size_of, ptr::null_mut};
@@ -12,6 +13,184 @@ use windows_sys::Win32::{
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+const REMINDER_MODES: [(&str, ReminderMode); 3] = [
+    ("自动", ReminderMode::Auto),
+    ("声音", ReminderMode::Sound),
+    ("静音", ReminderMode::SilentVisual),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuAction {
+    ReminderMode,
+    BedtimeTime,
+    SkipTonight,
+    ResumeTonight,
+    ResetTimer,
+    ResetPosition,
+    Autostart,
+    Exit,
+}
+
+#[derive(Clone, Copy)]
+struct MenuRow {
+    action: MenuAction,
+    y: f32,
+    height: f32,
+}
+
+impl MenuRow {
+    fn bounds(self, width: f32) -> RectF {
+        let x = match self.action {
+            MenuAction::ReminderMode | MenuAction::BedtimeTime => 10.0,
+            _ => 6.0,
+        };
+        RectF {
+            X: x,
+            Y: self.y,
+            Width: width - x * 2.0,
+            Height: self.height,
+        }
+    }
+}
+
+pub(super) struct MenuModel {
+    rows: Vec<MenuRow>,
+    skip: Option<MenuAction>,
+}
+
+impl MenuModel {
+    pub(super) fn new(config: BedtimeConfig, bedtime: BedtimeSnapshot) -> Self {
+        let skip = Self::skip_action(config, bedtime);
+        let mut rows = vec![
+            MenuRow {
+                action: MenuAction::ReminderMode,
+                y: 68.0,
+                height: 26.0,
+            },
+            MenuRow {
+                action: MenuAction::BedtimeTime,
+                y: 132.0,
+                height: 26.0,
+            },
+        ];
+        rows.extend(
+            skip.into_iter()
+                .chain([
+                    MenuAction::ResetTimer,
+                    MenuAction::ResetPosition,
+                    MenuAction::Autostart,
+                    MenuAction::Exit,
+                ])
+                .enumerate()
+                .map(|(index, action)| MenuRow {
+                    action,
+                    y: 172.0 + index as f32 * 27.0,
+                    height: 27.0,
+                }),
+        );
+        Self { rows, skip }
+    }
+
+    fn skip_action(config: BedtimeConfig, bedtime: BedtimeSnapshot) -> Option<MenuAction> {
+        if !config.enabled {
+            None
+        } else if bedtime.skipped_tonight {
+            Some(MenuAction::ResumeTonight)
+        } else {
+            bedtime.in_evening_window.then_some(MenuAction::SkipTonight)
+        }
+    }
+
+    fn height(&self) -> f32 {
+        let last = self.rows.last().unwrap();
+        last.y + last.height + 6.0
+    }
+
+    fn index(&self, action: MenuAction) -> Option<usize> {
+        self.rows.iter().position(|row| row.action == action)
+    }
+
+    fn row(&self, action: MenuAction) -> MenuRow {
+        self.rows[self.index(action).unwrap()]
+    }
+
+    fn hit(&self, width: f32, x: f32, y: f32) -> Option<MenuAction> {
+        self.rows
+            .iter()
+            .find(|row| {
+                let bounds = row.bounds(width);
+                (bounds.X..bounds.X + bounds.Width).contains(&x)
+                    && (bounds.Y..bounds.Y + bounds.Height).contains(&y)
+            })
+            .map(|row| row.action)
+    }
+
+    fn step(&self, selected: Option<MenuAction>, down: bool) -> MenuAction {
+        let len = self.rows.len();
+        let index = selected.and_then(|action| self.index(action));
+        let next = match (index, down) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.rows[next].action
+    }
+
+    fn selection_after(&self, previous: &Self, action: MenuAction) -> MenuAction {
+        if self.index(action).is_some() {
+            action
+        } else if previous.skip == Some(action)
+            && let Some(skip) = self.skip
+        {
+            skip
+        } else {
+            self.rows[previous.index(action).unwrap().min(self.rows.len() - 1)].action
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BedtimeSegment {
+    Earlier,
+    Toggle,
+    Later,
+}
+
+const BEDTIME_SEGMENTS: [(BedtimeSegment, &str); 3] = [
+    (BedtimeSegment::Earlier, "−"),
+    (BedtimeSegment::Toggle, ""),
+    (BedtimeSegment::Later, "+"),
+];
+
+fn segments(row: RectF, widths: [f32; 3]) -> [RectF; 3] {
+    let mut x = row.X + 2.0;
+    widths.map(|width| {
+        let rect = RectF {
+            X: x,
+            Width: width,
+            ..row
+        };
+        x += width;
+        rect
+    })
+}
+
+fn reminder_segments(row: RectF) -> [RectF; 3] {
+    segments(row, [(row.Width - 4.0) / 3.0; 3])
+}
+
+fn bedtime_segments(row: RectF) -> [RectF; 3] {
+    segments(row, [36.0, row.Width - 76.0, 36.0])
+}
+
+fn segment_hit<T>(rects: [RectF; 3], values: [T; 3], x: f32) -> Option<T> {
+    rects
+        .into_iter()
+        .zip(values)
+        .find_map(|(rect, value)| (rect.X..rect.X + rect.Width).contains(&x).then_some(value))
+}
+
 impl App {
     fn menu_layout_width(&self) -> f32 {
         self.capsule
@@ -19,21 +198,24 @@ impl App {
             .max(198.0)
     }
 
-    fn menu_has_skip_row(&self) -> bool {
-        self.bedtime_config.enabled
-            && (self.bedtime.in_evening_window || self.bedtime.skipped_tonight)
-    }
-
-    fn menu_action_count(&self) -> i32 {
-        if self.menu_has_skip_row() { 5 } else { 4 }
-    }
-
-    fn menu_max_selected(&self) -> i32 {
-        1 + self.menu_action_count()
-    }
-
-    fn menu_layout_height(&self) -> f32 {
-        172.0 + self.menu_action_count() as f32 * 27.0 + 6.0
+    pub(super) fn sync_open_menu_bedtime(&mut self) {
+        if self.popup.is_none()
+            || self.menu_model.skip == MenuModel::skip_action(self.bedtime_config, self.bedtime)
+        {
+            return;
+        }
+        let model = MenuModel::new(self.bedtime_config, self.bedtime);
+        self.selected = if self.menu_keyboard_selection {
+            self.selected
+                .map(|action| model.selection_after(&self.menu_model, action))
+        } else {
+            self.hover_segment = None;
+            self.hover_bedtime_seg = None;
+            None
+        };
+        self.menu_model = model;
+        self.resize_open_menu_if_needed();
+        self.draw_menu();
     }
 
     fn resize_open_menu_if_needed(&mut self) {
@@ -41,7 +223,7 @@ impl App {
             return;
         };
         let target_w = (self.menu_layout_width() * self.scale).round() as i32;
-        let target_h = (self.menu_layout_height() * self.scale).round() as i32;
+        let target_h = (self.menu_model.height() * self.scale).round() as i32;
         if surface.width == target_w && surface.height == target_h {
             return;
         }
@@ -83,7 +265,7 @@ impl App {
         }
     }
 
-    pub(super) fn show_menu(&mut self) -> Result<(), String> {
+    pub(super) fn show_menu(&mut self) {
         let mut point = POINT::default();
         unsafe {
             win(GetCursorPos(&mut point));
@@ -91,14 +273,15 @@ impl App {
         self.hovered = false;
         self.anim.clear_hover();
         self.set_hud_visible(false);
-        self.startup_enabled = crate::autostart::enabled()?;
-        self.refresh_audio_state(true);
+        self.autostart.refresh();
         self.update_bedtime(now(), false);
-        self.selected = -1;
-        self.hover_segment = -1;
-        self.hover_bedtime_seg = -1;
+        self.menu_model = MenuModel::new(self.bedtime_config, self.bedtime);
+        self.selected = None;
+        self.menu_keyboard_selection = false;
+        self.hover_segment = None;
+        self.hover_bedtime_seg = None;
         let width = self.menu_layout_width();
-        let height = self.menu_layout_height();
+        let height = self.menu_model.height();
         self.popup = Some(Surface::new(
             (width * self.scale).round() as i32,
             (height * self.scale).round() as i32,
@@ -136,7 +319,16 @@ impl App {
             SetForegroundWindow(self.menu);
             SetFocus(self.menu);
         }
-        Ok(())
+    }
+
+    pub(super) fn autostart_completed(&mut self) {
+        let error = self.autostart.poll();
+        if self.popup.is_some() {
+            self.draw_menu();
+        }
+        if let Some(err) = error {
+            report_error(&err);
+        }
     }
 
     pub(super) fn hide_menu(&mut self) {
@@ -146,7 +338,7 @@ impl App {
         self.popup = None;
     }
 
-    fn draw_menu(&self) {
+    pub(super) fn draw_menu(&self) {
         let surface = self.popup.as_ref().unwrap();
         let width = surface.width as f32 / self.scale;
         let height = surface.height as f32 / self.scale;
@@ -232,11 +424,14 @@ impl App {
         );
 
         // 3-Way Segmented Pill Toggle: [ 自动 | 声音 | 静音 ]
-        let seg_x = 10.0;
-        let seg_y = 68.0;
-        let seg_w = width - 20.0;
-        let seg_h = 26.0;
-        if self.selected == 0 {
+        let reminder_row = self.menu_model.row(MenuAction::ReminderMode).bounds(width);
+        let RectF {
+            X: seg_x,
+            Y: seg_y,
+            Width: seg_w,
+            Height: seg_h,
+        } = reminder_row;
+        if self.selected == Some(MenuAction::ReminderMode) {
             surface.stroke_rounded_rect(
                 seg_x - 1.0,
                 seg_y - 1.0,
@@ -248,16 +443,11 @@ impl App {
             );
         }
         surface.fill_rounded_rect(seg_x, seg_y, seg_w, seg_h, 7.0, 0xff12141a);
-        let each_w = (seg_w - 4.0) / 3.0;
-        for (idx, (label, mode)) in [
-            ("自动", ReminderMode::Auto),
-            ("声音", ReminderMode::Sound),
-            ("静音", ReminderMode::SilentVisual),
-        ]
-        .into_iter()
-        .enumerate()
+        for ((label, mode), rect) in REMINDER_MODES
+            .into_iter()
+            .zip(reminder_segments(reminder_row))
         {
-            let bx = seg_x + 2.0 + idx as f32 * each_w;
+            let (bx, each_w) = (rect.X, rect.Width);
             let active = self.reminder_mode == mode;
             if active {
                 surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 5.5, 0xff323846);
@@ -270,7 +460,7 @@ impl App {
                     0x2effffff,
                     1.0,
                 );
-            } else if self.hover_segment == idx as i32 {
+            } else if self.hover_segment == Some(mode) {
                 surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 5.5, 0x16ffffff);
             }
             surface.text(
@@ -330,8 +520,14 @@ impl App {
         );
 
         // Bedtime Stepper Pill: [ − | 23:00 | + ]
-        let bed_y = 132.0;
-        if self.selected == 1 {
+        let bed_row = self.menu_model.row(MenuAction::BedtimeTime).bounds(width);
+        let RectF {
+            X: seg_x,
+            Y: bed_y,
+            Width: seg_w,
+            Height: seg_h,
+        } = bed_row;
+        if self.selected == Some(MenuAction::BedtimeTime) {
             surface.stroke_rounded_rect(
                 seg_x - 1.0,
                 bed_y - 1.0,
@@ -343,17 +539,12 @@ impl App {
             );
         }
         surface.fill_rounded_rect(seg_x, bed_y, seg_w, seg_h, 7.0, 0xff12141a);
-        let step_w = 36.0;
-        let mid_w = seg_w - 4.0 - step_w * 2.0;
-        let zones = [
-            (seg_x + 2.0, step_w, "−"),
-            (seg_x + 2.0 + step_w, mid_w, ""),
-            (seg_x + 2.0 + step_w + mid_w, step_w, "+"),
-        ];
         let time_str = self.bedtime_config.format_time();
-        for (idx, (bx, bw, label)) in zones.into_iter().enumerate() {
-            let is_mid = idx == 1;
-            let hovered = self.hover_bedtime_seg == idx as i32;
+        for ((segment, label), rect) in BEDTIME_SEGMENTS.into_iter().zip(bedtime_segments(bed_row))
+        {
+            let (bx, bw) = (rect.X, rect.Width);
+            let is_mid = segment == BedtimeSegment::Toggle;
+            let hovered = self.hover_bedtime_seg == Some(segment);
             if is_mid && self.bedtime_config.enabled {
                 let fill = if hovered {
                     Palette::TWILIGHT.mid.argb(0.42)
@@ -405,27 +596,33 @@ impl App {
         surface.rect(10.0, 166.0, width - 20.0, 1.0, 0x1effffff);
 
         // Action rows
-        let has_skip = self.menu_has_skip_row();
-        let mut rows: Vec<(&str, bool, bool)> = Vec::with_capacity(5);
-        if has_skip {
-            let skip_label = if self.bedtime.skipped_tonight {
-                "恢复今晚就寝"
-            } else {
-                "今晚跳过就寝"
+        for row in &self.menu_model.rows {
+            let text = match row.action {
+                MenuAction::ReminderMode | MenuAction::BedtimeTime => continue,
+                MenuAction::SkipTonight => "今晚跳过就寝",
+                MenuAction::ResumeTonight => "恢复今晚就寝",
+                MenuAction::ResetTimer => "重置计时",
+                MenuAction::ResetPosition => "重置位置",
+                MenuAction::Autostart => "开机自启动",
+                MenuAction::Exit => "退出",
             };
-            rows.push((skip_label, false, false));
-        }
-        rows.push(("重置计时", false, false));
-        rows.push(("重置位置", false, false));
-        rows.push(("开机自启动", true, false));
-        rows.push(("退出", false, true));
-
-        for (index, (text, is_autostart, is_exit)) in rows.into_iter().enumerate() {
-            let y = 172.0 + index as f32 * 27.0;
-            let item_id = index as i32 + 2;
-            if self.selected == item_id {
-                surface.fill_rounded_rect(6.0, y, width - 12.0, 26.0, 6.0, 0x22ffffff);
+            let selected = self.selected == Some(row.action);
+            let bounds = row.bounds(width);
+            let y = bounds.Y;
+            let h = bounds.Height - 1.0;
+            if selected {
+                surface.fill_rounded_rect(bounds.X, y, bounds.Width, h, 6.0, 0x22ffffff);
             }
+            let (color, hint, check) = match row.action {
+                MenuAction::Autostart => match self.autostart.state() {
+                    StartupState::Loading => (0xff8b92a0, Some(("读取中…", 0xff8b92a0)), false),
+                    StartupState::Applying => (0xff8b92a0, Some(("应用中…", 0xff8b92a0)), false),
+                    StartupState::Ready(enabled) => (0xffe4e8f0, None, enabled),
+                    StartupState::Unavailable => (0xff9aa1ad, Some(("不可用", 0xffd6a36c)), false),
+                },
+                MenuAction::Exit if selected => (0xffff8078, None, false),
+                _ => (0xffe4e8f0, None, false),
+            };
             surface.text(
                 text,
                 "Microsoft YaHei UI",
@@ -435,16 +632,28 @@ impl App {
                     X: 28.0,
                     Y: y,
                     Width: width - 36.0,
-                    Height: 26.0,
+                    Height: h,
                 },
-                if is_exit && self.selected == item_id {
-                    0xffff8078
-                } else {
-                    0xffe4e8f0
-                },
+                color,
                 false,
             );
-            if is_autostart && self.startup_enabled {
+            if let Some((text, color)) = hint {
+                surface.text_aligned(
+                    text,
+                    "Microsoft YaHei UI",
+                    10.5,
+                    false,
+                    RectF {
+                        X: 110.0,
+                        Y: y,
+                        Width: width - 124.0,
+                        Height: h,
+                    },
+                    color,
+                    StringAlignmentFar,
+                );
+            }
+            if check {
                 surface.line(13.5, y + 13.5, 16.5, y + 16.5, 0xff72d8ff, 1.6);
                 surface.line(16.5, y + 16.5, 22.0, y + 9.5, 0xff72d8ff, 1.6);
             }
@@ -457,55 +666,9 @@ impl App {
         surface.present(self.menu, rect.left, rect.top);
     }
 
-    fn menu_segment(&self, x: f32, y: f32) -> i32 {
-        let Some(surface) = self.popup.as_ref() else {
-            return -1;
-        };
-        let width = surface.width as f32 / self.scale;
-        let seg_x = 10.0;
-        let seg_w = width - 20.0;
-        if (66.0..96.0).contains(&y) && (seg_x..seg_x + seg_w).contains(&x) {
-            let idx = (((x - seg_x) / seg_w) * 3.0).floor() as i32;
-            idx.clamp(0, 2)
-        } else {
-            -1
-        }
-    }
-
-    fn menu_bedtime_segment(&self, x: f32, y: f32) -> i32 {
-        let Some(surface) = self.popup.as_ref() else {
-            return -1;
-        };
-        let width = surface.width as f32 / self.scale;
-        let seg_x = 10.0;
-        let seg_w = width - 20.0;
-        let step_w = 36.0;
-        if (130.0..160.0).contains(&y) && (seg_x..seg_x + seg_w).contains(&x) {
-            if x < seg_x + 2.0 + step_w {
-                0
-            } else if x > seg_x + seg_w - 2.0 - step_w {
-                2
-            } else {
-                1
-            }
-        } else {
-            -1
-        }
-    }
-
-    fn menu_item(&self, y: f32) -> i32 {
-        let count = self.menu_action_count();
-        let bottom = 172.0 + count as f32 * 27.0;
-        if (172.0..bottom).contains(&y) {
-            (((y - 172.0) / 27.0) as i32 + 2).clamp(2, 1 + count)
-        } else {
-            -1
-        }
-    }
-
     fn set_reminder_mode(&mut self, mode: ReminderMode) -> Result<(), String> {
-        self.reminder_mode = mode;
         mode.save()?;
+        self.reminder_mode = mode;
         self.refresh_audio_state(true);
         self.render_work_frame(0.0);
         if self.popup.is_some() {
@@ -515,15 +678,14 @@ impl App {
     }
 
     fn apply_bedtime_config(&mut self, config: BedtimeConfig) -> Result<(), String> {
-        self.bedtime_config = config;
         config.save()?;
+        self.bedtime_config = config;
         let tick_now = now();
         self.update_bedtime(tick_now, false);
         self.update_veil(0.0);
         self.render_work_frame(0.0);
         self.update_timer_cadence();
         if self.popup.is_some() {
-            self.resize_open_menu_if_needed();
             self.draw_menu();
         }
         Ok(())
@@ -542,32 +704,73 @@ impl App {
         self.apply_bedtime_config(cfg)
     }
 
-    fn toggle_skip_tonight(&mut self) -> Result<(), String> {
-        let mut cfg = self.bedtime_config;
-        if self.bedtime.skipped_tonight {
-            cfg.skipped_night = None;
-        } else {
-            cfg.skipped_night = Some(self.bedtime.night_id);
-        }
-        self.apply_bedtime_config(cfg)
-    }
-
-    fn activate_menu(&mut self, item: i32) -> Result<bool, String> {
-        let has_skip = self.menu_has_skip_row();
-        self.hide_menu();
-        let offset = if has_skip { 1 } else { 0 };
-        if has_skip && item == 2 {
-            self.toggle_skip_tonight()?;
-            return Ok(true);
-        }
-        match item - offset {
-            2 => self.reset(),
-            3 => self.reset_position()?,
-            4 => crate::autostart::set_enabled(!self.startup_enabled)?,
-            5 => return Ok(false),
-            _ => unreachable!("unknown menu action"),
+    fn activate_menu(&mut self, action: MenuAction) -> Result<bool, String> {
+        match action {
+            MenuAction::ReminderMode => self.set_reminder_mode(self.reminder_mode.next())?,
+            MenuAction::BedtimeTime => self.toggle_bedtime_enabled()?,
+            MenuAction::Autostart => match self.autostart.state() {
+                StartupState::Loading | StartupState::Applying => (),
+                StartupState::Unavailable => {
+                    self.autostart.refresh();
+                    self.draw_menu();
+                }
+                StartupState::Ready(_) => {
+                    self.hide_menu();
+                    self.autostart.toggle();
+                }
+            },
+            MenuAction::SkipTonight | MenuAction::ResumeTonight => {
+                self.hide_menu();
+                let mut config = self.bedtime_config;
+                config.skipped_night =
+                    (action == MenuAction::SkipTonight).then_some(self.bedtime.night_id);
+                self.apply_bedtime_config(config)?;
+            }
+            MenuAction::ResetTimer => {
+                self.hide_menu();
+                self.reset();
+            }
+            MenuAction::ResetPosition => {
+                self.hide_menu();
+                self.reset_position()?;
+            }
+            MenuAction::Exit => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn menu_pointer_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> (
+        Option<MenuAction>,
+        Option<ReminderMode>,
+        Option<BedtimeSegment>,
+    ) {
+        let surface = self.popup.as_ref().unwrap();
+        let width = surface.width as f32 / surface.scale;
+        match self.menu_model.hit(width, x, y) {
+            Some(MenuAction::ReminderMode) => {
+                let row = self.menu_model.row(MenuAction::ReminderMode).bounds(width);
+                let mode = segment_hit(
+                    reminder_segments(row),
+                    REMINDER_MODES.map(|(_, mode)| mode),
+                    x,
+                );
+                (None, mode, None)
+            }
+            Some(MenuAction::BedtimeTime) => {
+                let row = self.menu_model.row(MenuAction::BedtimeTime).bounds(width);
+                let segment = segment_hit(
+                    bedtime_segments(row),
+                    BEDTIME_SEGMENTS.map(|(segment, _)| segment),
+                    x,
+                );
+                (None, None, segment)
+            }
+            action => (action, None, None),
+        }
     }
 
     pub(super) fn menu_event(&mut self, message: &MSG, x: f32, y: f32) -> Result<bool, String> {
@@ -575,49 +778,44 @@ impl App {
         match message.message {
             CLOSE => self.hide_menu(),
             WM_LBUTTONUP if self.popup.is_some() => {
-                let seg = self.menu_segment(x, y);
-                if seg >= 0 {
-                    let mode = ReminderMode::from_u32(seg as u32).unwrap_or_default();
+                let (action, mode, segment) = self.menu_pointer_target(x, y);
+                if let Some(mode) = mode {
                     self.set_reminder_mode(mode)?;
-                    return Ok(true);
-                }
-                let bed_seg = self.menu_bedtime_segment(x, y);
-                if bed_seg >= 0 {
-                    match bed_seg {
-                        0 => self.step_bedtime(-STEP_MINUTES)?,
-                        1 => self.toggle_bedtime_enabled()?,
-                        2 => self.step_bedtime(STEP_MINUTES)?,
-                        _ => (),
+                } else if let Some(segment) = segment {
+                    match segment {
+                        BedtimeSegment::Earlier => self.step_bedtime(-STEP_MINUTES)?,
+                        BedtimeSegment::Toggle => self.toggle_bedtime_enabled()?,
+                        BedtimeSegment::Later => self.step_bedtime(STEP_MINUTES)?,
                     }
-                    return Ok(true);
-                }
-                let item = self.menu_item(y);
-                if item >= 2 {
-                    return self.activate_menu(item);
+                } else if let Some(action) = action {
+                    return self.activate_menu(action);
                 }
             }
             BLUR if unsafe { GetForegroundWindow() } != self.menu => self.hide_menu(),
             WM_MOUSEMOVE if self.popup.is_some() => {
-                let seg = self.menu_segment(x, y);
-                let bed_seg = self.menu_bedtime_segment(x, y);
-                let item = self.menu_item(y);
-                if self.hover_segment != seg
-                    || self.hover_bedtime_seg != bed_seg
-                    || self.selected != item
+                let (action, mode, segment) = self.menu_pointer_target(x, y);
+                self.menu_keyboard_selection = false;
+                if self.hover_segment != mode
+                    || self.hover_bedtime_seg != segment
+                    || self.selected != action
                 {
-                    self.hover_segment = seg;
-                    self.hover_bedtime_seg = bed_seg;
-                    self.selected = item;
+                    self.hover_segment = mode;
+                    self.hover_bedtime_seg = segment;
+                    self.selected = action;
                     self.draw_menu();
                 }
+                let clickable = match action {
+                    Some(MenuAction::Autostart) => matches!(
+                        self.autostart.state(),
+                        StartupState::Ready(_) | StartupState::Unavailable
+                    ),
+                    Some(_) => true,
+                    None => mode.is_some() || segment.is_some(),
+                };
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
-                        if seg >= 0 || bed_seg >= 0 || item >= 2 {
-                            IDC_HAND
-                        } else {
-                            IDC_ARROW
-                        },
+                        if clickable { IDC_HAND } else { IDC_ARROW },
                     ));
                     TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -627,60 +825,158 @@ impl App {
                     });
                 }
             }
-            WM_MOUSELEAVE if self.popup.is_some() => {
-                if self.hover_segment != -1 || self.hover_bedtime_seg != -1 || self.selected != -1 {
-                    self.hover_segment = -1;
-                    self.hover_bedtime_seg = -1;
-                    self.selected = -1;
+            WM_MOUSELEAVE if self.popup.is_some() && !self.menu_keyboard_selection => {
+                if self.hover_segment.is_some()
+                    || self.hover_bedtime_seg.is_some()
+                    || self.selected.is_some()
+                {
+                    self.hover_segment = None;
+                    self.hover_bedtime_seg = None;
+                    self.selected = None;
                     self.draw_menu();
                 }
             }
-            WM_KEYDOWN if self.popup.is_some() => {
-                let max_sel = self.menu_max_selected();
-                match message.wParam as u16 {
-                    VK_ESCAPE => self.hide_menu(),
-                    VK_DOWN => {
-                        self.selected = if self.selected >= max_sel {
-                            0
-                        } else {
-                            self.selected + 1
-                        };
-                        self.draw_menu();
-                    }
-                    VK_UP => {
-                        self.selected = if self.selected <= 0 {
-                            max_sel
-                        } else {
-                            self.selected - 1
-                        };
-                        self.draw_menu();
-                    }
-                    VK_RIGHT if self.selected == 0 => {
-                        self.set_reminder_mode(self.reminder_mode.next())?;
-                    }
-                    VK_LEFT if self.selected == 0 => {
-                        self.set_reminder_mode(self.reminder_mode.prev())?;
-                    }
-                    VK_RIGHT if self.selected == 1 => {
-                        self.step_bedtime(STEP_MINUTES)?;
-                    }
-                    VK_LEFT if self.selected == 1 => {
-                        self.step_bedtime(-STEP_MINUTES)?;
-                    }
-                    VK_RETURN | VK_SPACE => {
-                        if self.selected == 0 {
-                            self.set_reminder_mode(self.reminder_mode.next())?;
-                        } else if self.selected == 1 {
-                            self.toggle_bedtime_enabled()?;
-                        } else if self.selected >= 2 {
-                            return self.activate_menu(self.selected);
-                        }
-                    }
-                    _ => (),
+            WM_KEYDOWN if self.popup.is_some() => match (message.wParam as u16, self.selected) {
+                (VK_ESCAPE, _) => self.hide_menu(),
+                (key @ (VK_DOWN | VK_UP), selected) => {
+                    self.menu_keyboard_selection = true;
+                    self.hover_segment = None;
+                    self.hover_bedtime_seg = None;
+                    self.selected = Some(self.menu_model.step(selected, key == VK_DOWN));
+                    self.draw_menu();
                 }
-            }
+                (VK_RIGHT, Some(MenuAction::ReminderMode)) => {
+                    self.set_reminder_mode(self.reminder_mode.next())?
+                }
+                (VK_LEFT, Some(MenuAction::ReminderMode)) => {
+                    self.set_reminder_mode(self.reminder_mode.prev())?
+                }
+                (VK_RIGHT, Some(MenuAction::BedtimeTime)) => self.step_bedtime(STEP_MINUTES)?,
+                (VK_LEFT, Some(MenuAction::BedtimeTime)) => self.step_bedtime(-STEP_MINUTES)?,
+                (VK_RETURN | VK_SPACE, Some(action)) => return self.activate_menu(action),
+                _ => (),
+            },
             _ => (),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bedtime::LocalClock;
+
+    fn model_at(config: BedtimeConfig, day: u32, hour: u32, minute: u32, second: u32) -> MenuModel {
+        let clock = LocalClock {
+            year: 2026,
+            month: 12,
+            day,
+            hour,
+            minute,
+            second,
+        };
+        MenuModel::new(config, config.evaluate(clock))
+    }
+
+    #[test]
+    fn open_menu_rows_and_keyboard_selection_follow_bedtime_boundaries() {
+        use MenuAction::*;
+        let config = BedtimeConfig::default();
+        let before = model_at(config, 4, 22, 29, 59);
+        let evening = model_at(config, 4, 22, 30, 0);
+        let late = model_at(config, 5, 4, 59, 59);
+        let morning = model_at(config, 5, 5, 0, 0);
+        for (model, actions) in [
+            (
+                &before,
+                &[
+                    ReminderMode,
+                    BedtimeTime,
+                    ResetTimer,
+                    ResetPosition,
+                    Autostart,
+                    Exit,
+                ][..],
+            ),
+            (
+                &evening,
+                &[
+                    ReminderMode,
+                    BedtimeTime,
+                    SkipTonight,
+                    ResetTimer,
+                    ResetPosition,
+                    Autostart,
+                    Exit,
+                ][..],
+            ),
+            (
+                &late,
+                &[
+                    ReminderMode,
+                    BedtimeTime,
+                    SkipTonight,
+                    ResetTimer,
+                    ResetPosition,
+                    Autostart,
+                    Exit,
+                ][..],
+            ),
+            (
+                &morning,
+                &[
+                    ReminderMode,
+                    BedtimeTime,
+                    ResetTimer,
+                    ResetPosition,
+                    Autostart,
+                    Exit,
+                ][..],
+            ),
+        ] {
+            let mut selected = None;
+            for (row, action) in model.rows.iter().zip(actions) {
+                assert_eq!(row.action, *action);
+                assert_eq!(model.hit(198.0, 50.0, row.y + 1.0), Some(*action));
+                selected = Some(model.step(selected, true));
+                assert_eq!(selected, Some(*action));
+            }
+            assert_eq!(model.rows.len(), actions.len());
+            assert_eq!(model.step(selected, true), ReminderMode);
+            assert_eq!(model.step(Some(ReminderMode), false), Exit);
+        }
+        assert_eq!(evening.height() - before.height(), 27.0);
+        assert_eq!(late.height() - morning.height(), 27.0);
+        assert_eq!(evening.selection_after(&before, Exit), Exit);
+        assert_eq!(morning.selection_after(&late, Autostart), Autostart);
+        assert_eq!(morning.selection_after(&late, SkipTonight), ResetTimer);
+    }
+
+    #[test]
+    fn skip_and_resume_keep_the_same_selection() {
+        let config = BedtimeConfig::default();
+        let evening = model_at(config, 4, 23, 0, 0);
+        let skipped = BedtimeConfig {
+            skipped_night: Some(
+                config
+                    .evaluate(LocalClock {
+                        year: 2026,
+                        month: 12,
+                        day: 4,
+                        hour: 23,
+                        minute: 0,
+                        second: 0,
+                    })
+                    .night_id,
+            ),
+            ..config
+        };
+        let resumed = model_at(skipped, 5, 0, 0, 0);
+        assert_eq!(
+            resumed.selection_after(&evening, MenuAction::SkipTonight),
+            MenuAction::ResumeTonight
+        );
+        assert_eq!(resumed.height(), evening.height());
     }
 }

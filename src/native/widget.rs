@@ -1058,7 +1058,7 @@ impl App {
                     self.update_timer_cadence();
                 }
             }
-            WM_LBUTTONUP if self.drag.is_some() => {
+            WM_LBUTTONUP | CANCEL_DRAG if self.drag.is_some() => {
                 let drag = self.drag.take().unwrap();
                 unsafe {
                     if GetCapture() == self.monitor {
@@ -1067,20 +1067,20 @@ impl App {
                 }
                 if drag.moved {
                     self.snap()?;
-                } else if self.bedtime.phase.is_past() {
-                    self.begin_bedtime_curtain(false);
                 } else {
-                    self.begin_rest();
-                }
-            }
-            CANCEL_DRAG => {
-                if let Some(drag) = self.drag.take() {
-                    if drag.moved {
-                        self.snap()?;
+                    if self.pending_layout {
+                        self.layout();
+                    }
+                    if message.message == WM_LBUTTONUP {
+                        if self.bedtime.phase.is_past() {
+                            self.begin_bedtime_curtain(false);
+                        } else {
+                            self.begin_rest();
+                        }
                     }
                 }
             }
-            WM_RBUTTONDOWN if !self.overlay_active() && self.drag.is_none() => self.show_menu()?,
+            WM_RBUTTONDOWN if !self.overlay_active() && self.drag.is_none() => self.show_menu(),
             _ => (),
         }
         Ok(())

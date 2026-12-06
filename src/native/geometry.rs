@@ -231,8 +231,12 @@ impl Dock {
 }
 
 pub(super) fn monitor_at(point: POINT) -> (MONITORINFO, f32) {
+    monitor_info(point, MONITOR_DEFAULTTONEAREST)
+}
+
+fn monitor_info(point: POINT, fallback: MONITOR_FROM_FLAGS) -> (MONITORINFO, f32) {
     unsafe {
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromPoint(point, fallback);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -244,6 +248,59 @@ pub(super) fn monitor_at(point: POINT) -> (MONITORINFO, f32) {
             0
         );
         (info, x as f32 / 96.0)
+    }
+}
+
+pub(super) struct OverlayViewport {
+    pub(super) desktop_origin: POINT,
+    origin: POINT,
+    scale: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+impl OverlayViewport {
+    pub(super) fn for_capsule(desktop: RECT, center: POINT) -> Self {
+        let (monitor, dpi_scale) = monitor_info(center, MONITOR_DEFAULTTOPRIMARY);
+        Self::new(desktop, monitor.rcMonitor, dpi_scale)
+    }
+
+    pub(super) fn new(desktop: RECT, monitor: RECT, dpi_scale: f32) -> Self {
+        let width = (monitor.right - monitor.left) as f32;
+        let height = (monitor.bottom - monitor.top) as f32;
+        // Keep the ring, countdown, and lower status lines visible on small, high-DPI displays.
+        let scale = dpi_scale.min(width / 420.0).min(height / 520.0);
+        Self {
+            desktop_origin: POINT {
+                x: desktop.left,
+                y: desktop.top,
+            },
+            origin: POINT {
+                x: monitor.left,
+                y: monitor.top,
+            },
+            scale,
+            width: width / scale,
+            height: height / scale,
+        }
+    }
+
+    pub(super) fn transform(&self) -> [f32; 6] {
+        [
+            self.scale,
+            0.0,
+            0.0,
+            self.scale,
+            (self.origin.x - self.desktop_origin.x) as f32,
+            (self.origin.y - self.desktop_origin.y) as f32,
+        ]
+    }
+
+    pub(super) fn logical_point(&self, point: POINT) -> (f32, f32) {
+        (
+            (point.x - self.origin.x) as f32 / self.scale,
+            (point.y - self.origin.y) as f32 / self.scale,
+        )
     }
 }
 

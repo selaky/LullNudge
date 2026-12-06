@@ -1,4 +1,4 @@
-use std::{mem::size_of, ptr::null_mut};
+use std::{mem::size_of, ptr::null_mut, sync::mpsc};
 use windows::{
     Win32::{
         Foundation::{
@@ -23,11 +23,111 @@ use windows::{
 
 const USERS_HIVE: i32 = 0x80000003u32 as i32;
 
-pub fn enabled() -> std::result::Result<bool, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Loading,
+    Applying,
+    Ready(bool),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Read,
+    Write(bool),
+}
+
+type Request = (u64, Operation);
+type Completion = (Request, std::result::Result<bool, String>);
+
+pub struct Worker {
+    state: State,
+    requests: mpsc::Sender<Request>,
+    completions: mpsc::Receiver<Completion>,
+    generation: u64,
+    read_pending: bool,
+}
+
+impl Worker {
+    pub fn start(notify: impl Fn() + Send + 'static) -> Self {
+        let (requests, incoming) = mpsc::channel::<Request>();
+        let (outgoing, completions) = mpsc::channel();
+        std::thread::spawn(move || {
+            for request in incoming {
+                let result = match request.1 {
+                    Operation::Read => enabled(),
+                    Operation::Write(value) => set_enabled(value).map(|()| value),
+                };
+                if outgoing.send((request, result)).is_err() {
+                    break;
+                }
+                notify();
+            }
+        });
+        Self {
+            state: State::Loading,
+            requests,
+            completions,
+            generation: 0,
+            read_pending: false,
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn refresh(&mut self) {
+        if self.read_pending || self.state == State::Applying {
+            return;
+        }
+        if self.state == State::Unavailable {
+            self.state = State::Loading;
+        }
+        self.read_pending = true;
+        self.send(Operation::Read);
+    }
+
+    pub fn toggle(&mut self) {
+        if let State::Ready(enabled) = self.state {
+            self.state = State::Applying;
+            self.send(Operation::Write(!enabled));
+        }
+    }
+
+    fn send(&mut self, operation: Operation) {
+        self.generation += 1;
+        self.requests.send((self.generation, operation)).unwrap();
+    }
+
+    pub fn poll(&mut self) -> Option<String> {
+        while let Ok(((generation, operation), result)) = self.completions.try_recv() {
+            if operation == Operation::Read {
+                self.read_pending = false;
+            }
+            if generation != self.generation {
+                continue;
+            }
+            match result {
+                Ok(enabled) => self.state = State::Ready(enabled),
+                Err(err) => {
+                    self.state = State::Unavailable;
+                    if matches!(operation, Operation::Write(_)) {
+                        self.refresh();
+                        return Some(err);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn enabled() -> std::result::Result<bool, String> {
     with_registry(|registry| registry.enabled())
 }
 
-pub fn set_enabled(enabled: bool) -> std::result::Result<(), String> {
+fn set_enabled(enabled: bool) -> std::result::Result<(), String> {
     with_registry(|registry| {
         let mut values = vec![("sValueName", VARIANT::from("EyeGuard"))];
         let method = if enabled {
@@ -245,5 +345,57 @@ mod tests {
             !matches_command(&registered, &BSTR::from(r#""C:\Tools\EyeGuard\Other.exe""#),)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn refreshes_coalesce_and_old_reads_cannot_override_writes() {
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, completions) = mpsc::channel();
+        let mut worker = Worker {
+            state: State::Loading,
+            requests,
+            completions,
+            generation: 0,
+            read_pending: false,
+        };
+        worker.refresh();
+        worker.refresh();
+        let initial = incoming.try_recv().unwrap();
+        assert_eq!(initial.1, Operation::Read);
+        assert!(incoming.try_recv().is_err());
+        outgoing.send((initial, Ok(false))).unwrap();
+        assert_eq!(worker.poll(), None);
+        assert_eq!(worker.state(), State::Ready(false));
+
+        worker.refresh();
+        let read = incoming.try_recv().unwrap();
+        worker.toggle();
+        let write = incoming.try_recv().unwrap();
+        assert_eq!(write.1, Operation::Write(true));
+        worker.refresh();
+        worker.toggle();
+        assert!(incoming.try_recv().is_err());
+        outgoing.send((read, Ok(false))).unwrap();
+        assert_eq!(worker.poll(), None);
+        assert_eq!(worker.state(), State::Applying);
+
+        outgoing.send((write, Ok(true))).unwrap();
+        assert_eq!(worker.poll(), None);
+        assert_eq!(worker.state(), State::Ready(true));
+
+        worker.toggle();
+        let disable = incoming.try_recv().unwrap();
+        outgoing
+            .send((disable, Err("write failed".into())))
+            .unwrap();
+        assert_eq!(worker.poll().as_deref(), Some("write failed"));
+        assert_eq!(worker.state(), State::Loading);
+        let retry = incoming.try_recv().unwrap();
+        assert_eq!(retry.1, Operation::Read);
+        outgoing.send((retry, Err("read failed".into()))).unwrap();
+        assert_eq!(worker.poll(), None);
+        assert_eq!(worker.state(), State::Unavailable);
+        worker.refresh();
+        assert_eq!(incoming.try_recv().unwrap().1, Operation::Read);
     }
 }
