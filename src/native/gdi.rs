@@ -793,7 +793,7 @@ mod tests {
     fn missing_font_renders_via_named_or_generic_fallback() {
         let _gdiplus = GdiPlus::start().unwrap();
         let surface = Surface::new(160, 48, 1.0);
-        let missing = "EyeGuard Missing Font 8b64";
+        let missing = "LullNudge Missing Font 8b64";
         let rect = RectF {
             X: 4.0,
             Y: 4.0,

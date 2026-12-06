@@ -16,7 +16,7 @@ impl Drop for RegistryKey {
     }
 }
 
-const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
+const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
 
 unsafe extern "system" fn collect_monitor_rect(
     _monitor: HMONITOR,

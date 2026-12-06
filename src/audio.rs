@@ -14,7 +14,7 @@ use windows_sys::{
     core::w,
 };
 
-const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
+const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
 const MODE_VALUE: *const u16 = w!("ReminderMode");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

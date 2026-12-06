@@ -1,13 +1,13 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/eyeguard.rc");
-    println!("cargo:rerun-if-changed=assets/eyeguard.ico");
-    let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("eyeguard.o");
+    println!("cargo:rerun-if-changed=assets/lullnudge.rc");
+    println!("cargo:rerun-if-changed=assets/lullnudge.ico");
+    let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lullnudge.o");
     let status = Command::new("windres")
         .args([
             "--input",
-            "assets/eyeguard.rc",
+            "assets/lullnudge.rc",
             "--output-format",
             "coff",
             "--output",

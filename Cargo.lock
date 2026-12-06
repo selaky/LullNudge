@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "eye-guard"
+name = "lull-nudge"
 version = "1.0.0"
 dependencies = [
  "windows",

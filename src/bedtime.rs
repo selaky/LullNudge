@@ -7,7 +7,7 @@ use windows_sys::{
     core::w,
 };
 
-const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
+const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
 const ENABLED_VALUE: *const u16 = w!("BedtimeEnabled");
 const MINUTES_VALUE: *const u16 = w!("BedtimeMinutes");
 // The old value stored a scheduled timestamp, not a civil day.

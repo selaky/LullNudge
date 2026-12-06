@@ -129,7 +129,7 @@ fn enabled() -> std::result::Result<bool, String> {
 
 fn set_enabled(enabled: bool) -> std::result::Result<(), String> {
     with_registry(|registry| {
-        let mut values = vec![("sValueName", VARIANT::from("EyeGuard"))];
+        let mut values = vec![("sValueName", VARIANT::from("LullNudge"))];
         let method = if enabled {
             let (status, _) = registry.call("CreateKey", &[])?;
             check_status(status)?;
@@ -261,10 +261,10 @@ impl Registry {
             for index in SafeArrayGetLBound(array, 1)?..=SafeArrayGetUBound(array, 1)? {
                 let mut name = BSTR::new();
                 SafeArrayGetElement(array, &index, (&mut name as *mut BSTR).cast())?;
-                if name.to_string().eq_ignore_ascii_case("EyeGuard") {
+                if name.to_string().eq_ignore_ascii_case("LullNudge") {
                     let (status, output) = self.call(
                         "GetStringValue",
-                        &[("sValueName", VARIANT::from("EyeGuard"))],
+                        &[("sValueName", VARIANT::from("LullNudge"))],
                     )?;
                     check_status(status)?;
                     return matches_command(
@@ -333,16 +333,16 @@ mod tests {
 
     #[test]
     fn startup_command_matches_the_same_windows_path_regardless_of_case() {
-        let registered = BSTR::from(r#""C:\Tools\EyeGuard\EyeGuard.exe""#);
+        let registered = BSTR::from(r#""C:\Tools\LullNudge\LullNudge.exe""#);
         assert!(
             matches_command(
                 &registered,
-                &BSTR::from(r#""c:\tools\eyeguard\eyeguard.exe""#),
+                &BSTR::from(r#""c:\tools\lullnudge\lullnudge.exe""#),
             )
             .unwrap()
         );
         assert!(
-            !matches_command(&registered, &BSTR::from(r#""C:\Tools\EyeGuard\Other.exe""#),)
+            !matches_command(&registered, &BSTR::from(r#""C:\Tools\LullNudge\Other.exe""#),)
                 .unwrap()
         );
     }

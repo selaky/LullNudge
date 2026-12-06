@@ -46,7 +46,7 @@ use windows_sys::{
     core::{BOOL, w},
 };
 
-const CLASS: *const u16 = w!("EyeGuard.Native.Window");
+const CLASS: *const u16 = w!("LullNudge.Native.Window");
 const LAYOUT: u32 = WM_APP + 1;
 const CLOSE: u32 = WM_APP + 2;
 const BLUR: u32 = WM_APP + 3;
@@ -74,7 +74,7 @@ fn now() -> u64 {
 }
 
 pub fn report_error(error: &str) {
-    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("EyeGuard");
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("LullNudge");
     let path = dir.join("error.log");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -90,7 +90,7 @@ pub fn report_error(error: &str) {
         MessageBoxW(
             null_mut(),
             wide(message).as_ptr(),
-            w!("EyeGuard — 程序发生错误"),
+            w!("LullNudge — 程序发生错误"),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -265,11 +265,11 @@ impl App {
             self.draw_menu();
         }
         let worked = self.worked();
-        let suppress_eye_milestones = matches!(
+        let suppress_work_milestones = matches!(
             self.bedtime.phase,
             BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
         );
-        if !suppress_eye_milestones {
+        if !suppress_work_milestones {
             for (index, threshold) in [
                 (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
                 (MILESTONE_OPTIMAL, WORK),
@@ -479,7 +479,7 @@ impl Drop for WindowClass {
 
 pub fn run() -> Result<(), String> {
     unsafe {
-        let mutex = CreateMutexW(null(), 0, w!("Local\\EyeGuard.Native"));
+        let mutex = CreateMutexW(null(), 0, w!("Local\\LullNudge.Native"));
         if mutex.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -495,13 +495,13 @@ pub fn run() -> Result<(), String> {
         let _gdiplus = GdiPlus::start()?;
         let class = WindowClass::register()?;
         // Debug builds expose a taskbar window so desktop automation can inspect the narrow capsule.
-        let monitor = class.window(w!("EyeGuard"), null_mut(), !cfg!(debug_assertions), false)?;
-        let aura = class.window(w!("EyeGuard — 光效"), null_mut(), true, true)?;
-        let veil = class.window(w!("EyeGuard — 夜幕"), null_mut(), true, true)?;
-        let hud = class.window(w!("EyeGuard — 状态"), monitor.0, true, true)?;
-        let overlay = class.window(w!("EyeGuard — 休息"), monitor.0, false, false)?;
+        let monitor = class.window(w!("LullNudge"), null_mut(), !cfg!(debug_assertions), false)?;
+        let aura = class.window(w!("LullNudge — 光效"), null_mut(), true, true)?;
+        let veil = class.window(w!("LullNudge — 夜幕"), null_mut(), true, true)?;
+        let hud = class.window(w!("LullNudge — 状态"), monitor.0, true, true)?;
+        let overlay = class.window(w!("LullNudge — 休息"), monitor.0, false, false)?;
         let menu = class.window(
-            w!("EyeGuard — 菜单"),
+            w!("LullNudge — 菜单"),
             monitor.0,
             !cfg!(debug_assertions),
             false,
@@ -641,8 +641,8 @@ mod tests {
         let mut child_hwnd = null_mut();
         let result = (|| -> Result<(), String> {
             let class = WindowClass::register()?;
-            let owner = class.window(w!("EyeGuard"), null_mut(), true, false)?;
-            let child = class.window(w!("EyeGuard"), owner.0, true, false)?;
+            let owner = class.window(w!("LullNudge"), null_mut(), true, false)?;
+            let child = class.window(w!("LullNudge"), owner.0, true, false)?;
             owner_hwnd = owner.0;
             child_hwnd = child.0;
             Err("early return".to_owned())

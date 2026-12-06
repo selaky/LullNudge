@@ -6,4 +6,4 @@ $env:PATH = (Join-Path $env:RUSTUP_HOME 'toolchains\stable-x86_64-pc-windows-gnu
 & '.\.tools\cargo\bin\cargo.exe' build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
 New-Item -ItemType Directory -Force 'release' | Out-Null
-Copy-Item -LiteralPath 'target\release\eye-guard.exe' -Destination 'release\EyeGuard.exe' -Force
+Copy-Item -LiteralPath 'target\release\lull-nudge.exe' -Destination 'release\LullNudge.exe' -Force
