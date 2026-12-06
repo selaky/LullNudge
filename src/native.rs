@@ -2462,8 +2462,7 @@ impl App {
 
         // Deep serene backdrop + subtle ambient spotlight
         surface.clear(0xea0a0c12);
-        let is_double = rest.title.contains("双倍");
-        let accent = if is_double {
+        let accent = if rest.is_double_bonus {
             Palette::GOLD
         } else {
             Palette::BLUE
@@ -2590,7 +2589,7 @@ impl App {
         let snap = self.bedtime_config.evaluate(LocalClock::now());
         self.bedtime = snap;
 
-        // Reset nightly state cleanly whenever a new evening cycle starts
+        // Reset nightly state when the local night cycle rolls over.
         if self.bedtime_night_id != Some(snap.night_id) {
             self.bedtime_night_id = Some(snap.night_id);
             self.bedtime_snooze_until = None;
@@ -2604,19 +2603,11 @@ impl App {
 
         let stage = Self::bedtime_stage_code(snap.phase);
 
-        if stage == 0 {
-            self.bedtime_snooze_until = None;
-            self.bedtime_startup_grace_until = None;
-            if self.bedtime_curtain {
-                self.close_bedtime_curtain();
-            }
-            self.bedtime_prev_stage = 0;
-            return;
-        }
-
         if stage < 3 {
-            // Back before bedtime (e.g. user shifted bedtime later)
-            self.bedtime_snooze_until = None;
+            // Moving bedtime later can change the phase without ending a snooze.
+            if snap.phase == BedtimePhase::Off {
+                self.bedtime_snooze_until = None;
+            }
             self.bedtime_startup_grace_until = None;
             if self.bedtime_curtain {
                 self.close_bedtime_curtain();
@@ -2784,7 +2775,7 @@ impl App {
     }
 
     fn menu_has_skip_row(&self) -> bool {
-        self.bedtime_config.enabled && self.bedtime.in_evening_window
+        self.bedtime_config.enabled && (self.bedtime.in_evening_window || self.bedtime.skipped_tonight)
     }
 
     fn menu_action_count(&self) -> i32 {

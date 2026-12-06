@@ -6,6 +6,7 @@ pub struct Rest {
     pub duration: u64,
     pub points: u64,
     pub title: String,
+    pub is_double_bonus: bool,
 }
 
 #[derive(Default)]
@@ -17,10 +18,10 @@ pub struct Session {
 impl Session {
     pub fn rest(&self, worked: u64) -> Rest {
         let long = self.cycle == 2;
-        let double = worked.abs_diff(WORK) <= BONUS;
+        let is_double_bonus = worked.abs_diff(WORK) <= BONUS;
         Rest {
             duration: if long { 600 } else { 30 },
-            points: (if long { 50 } else { 10 }) * if double { 2 } else { 1 },
+            points: (if long { 50 } else { 10 }) * if is_double_bonus { 2 } else { 1 },
             title: format!(
                 "{} - {}",
                 if long {
@@ -28,8 +29,13 @@ impl Session {
                 } else {
                     format!("小休息 ({}/3)", self.cycle + 1)
                 },
-                if double { "双倍生效" } else { "基础分" }
+                if is_double_bonus {
+                    "双倍生效"
+                } else {
+                    "基础分"
+                }
             ),
+            is_double_bonus,
         }
     }
 
@@ -46,8 +52,18 @@ mod tests {
     #[test]
     fn original_rest_and_score_rules() {
         let mut session = Session::default();
-        for (worked, points) in [(1019, 10), (1020, 20), (1200, 20), (1380, 20), (1381, 10)] {
-            assert_eq!(session.rest(worked).points, points);
+        for (worked, points, is_double_bonus) in [
+            (1019, 10, false),
+            (1020, 20, true),
+            (1200, 20, true),
+            (1380, 20, true),
+            (1381, 10, false),
+        ] {
+            let rest = session.rest(worked);
+            assert_eq!(
+                (rest.points, rest.is_double_bonus),
+                (points, is_double_bonus)
+            );
         }
         for (duration, points) in [(30, 10), (30, 10), (600, 50), (30, 10)] {
             let rest = session.rest(0);

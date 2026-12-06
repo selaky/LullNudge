@@ -10,7 +10,9 @@ use windows_sys::{
 const SETTINGS_KEY: *const u16 = w!("Software\\EyeGuard");
 const ENABLED_VALUE: *const u16 = w!("BedtimeEnabled");
 const MINUTES_VALUE: *const u16 = w!("BedtimeMinutes");
-const SKIPPED_VALUE: *const u16 = w!("BedtimeSkippedNight");
+// The old value stored a scheduled timestamp, not a civil day.
+const SKIPPED_VALUE: *const u16 = w!("BedtimeSkippedNightDay");
+const NIGHT_CUTOFF_SECS: i64 = 5 * 3600;
 
 pub const DEFAULT_BEDTIME_MINUTES: u32 = 23 * 60;
 pub const STEP_MINUTES: i32 = 15;
@@ -133,14 +135,16 @@ impl BedtimeConfig {
         } else if delta < NIGHT_WINDOW_AFTER_SECS - 86_400 {
             delta += 86_400;
         }
-        let abs_secs = clock.civil_days() * 86_400 + now_secs;
-        let night_id = abs_secs - delta;
-        let in_evening_window = delta >= -WINDDOWN_SECS;
+        let before_cutoff = now_secs < NIGHT_CUTOFF_SECS;
+        let night_id = clock.civil_days() - i64::from(before_cutoff);
+        // After rollover, do not revive the previous cycle's overdue reminder.
+        let in_evening_window = delta >= -WINDDOWN_SECS
+            && (before_cutoff || now_secs - delta >= NIGHT_CUTOFF_SECS);
         let skipped_tonight = self.skipped_night == Some(night_id);
 
         let phase = if !self.enabled || skipped_tonight {
             BedtimePhase::Off
-        } else if delta < -WINDDOWN_SECS {
+        } else if !in_evening_window {
             BedtimePhase::Daytime
         } else if delta < -LAST_CALL_SECS {
             BedtimePhase::WindDown {
@@ -175,11 +179,9 @@ impl BedtimeConfig {
                 cfg.minutes = v;
             }
         }
-        if let Some(v) = read_reg_u64(SKIPPED_VALUE) {
-            if v != 0 {
-                cfg.skipped_night = Some(v as i64);
-            }
-        }
+        cfg.skipped_night = read_reg_u64(SKIPPED_VALUE)
+            .and_then(|v| i64::try_from(v).ok())
+            .filter(|&day| day != 0);
         cfg
     }
 
@@ -323,10 +325,10 @@ fn read_reg_u64(name: *const u16) -> Option<u64> {
             &mut bytes,
         )
     };
-    if status == ERROR_FILE_NOT_FOUND || status != ERROR_SUCCESS {
-        None
-    } else {
+    if status == ERROR_SUCCESS && bytes == std::mem::size_of::<u64>() as u32 {
         Some(value)
+    } else {
+        None
     }
 }
 
@@ -382,10 +384,50 @@ mod tests {
         );
         assert_eq!(late.night_id, wd.night_id);
 
-        // 05:00 (+6h) starts the next day cleanly
+        // 05:00 starts the next night cycle and ends the default schedule's overdue window
         let morning = cfg.evaluate(clk(2026, 12, 5, 5, 0, 0));
         assert_eq!(morning.phase, BedtimePhase::Daytime);
         assert_ne!(morning.night_id, wd.night_id);
+    }
+
+    #[test]
+    fn changing_bedtime_on_the_same_evening_keeps_night_id_and_skip() {
+        let mut cfg = BedtimeConfig::default();
+        let evening = clk(2026, 12, 4, 23, 10, 0);
+        let night_id = cfg.evaluate(evening).night_id;
+        cfg.skipped_night = Some(night_id);
+
+        cfg.step_minutes(45); // 23:45, before wind-down
+        let later = cfg.evaluate(evening);
+        assert_eq!(later.night_id, night_id);
+        assert!(later.skipped_tonight);
+        assert_eq!(later.phase, BedtimePhase::Off);
+        assert!(!later.in_evening_window);
+
+        cfg.step_minutes(-60); // 22:45, past bedtime
+        let earlier = cfg.evaluate(evening);
+        assert_eq!(earlier.night_id, night_id);
+        assert!(earlier.skipped_tonight);
+        assert_eq!(earlier.phase, BedtimePhase::Off);
+        assert!(earlier.in_evening_window);
+    }
+
+    #[test]
+    fn changing_bedtime_after_midnight_keeps_the_same_night_until_cutoff() {
+        let mut cfg = BedtimeConfig::default();
+        let night_id = cfg.evaluate(clk(2026, 12, 31, 23, 10, 0)).night_id;
+        cfg.skipped_night = Some(night_id);
+
+        cfg.step_minutes(90); // 00:30
+        let early = cfg.evaluate(clk(2027, 1, 1, 4, 59, 59));
+        assert_eq!(early.night_id, night_id);
+        assert!(early.skipped_tonight);
+
+        let morning = cfg.evaluate(clk(2027, 1, 1, 5, 0, 0));
+        assert_eq!(morning.night_id, night_id + 1);
+        assert!(!morning.skipped_tonight);
+        assert_eq!(morning.phase, BedtimePhase::Daytime);
+        assert!(!morning.in_evening_window);
     }
 
     #[test]
