@@ -1,0 +1,641 @@
+mod gdi;
+mod geometry;
+mod menu;
+mod overlay;
+mod widget;
+
+use self::{
+    gdi::{GdiPlus, Surface},
+    geometry::{Dock, monitor_at},
+    overlay::OverlayFadeOut,
+};
+use crate::{
+    anim::{
+        Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
+        MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
+    },
+    audio::{EffectiveMode, ReminderMode},
+    bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
+    model::{BONUS, LIMIT, Rest, Session, WORK},
+};
+use std::{
+    ffi::OsStr,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{FromRawHandle, OwnedHandle},
+    },
+    ptr::{null, null_mut},
+    sync::mpsc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::ValidateRect,
+        System::{
+            Diagnostics::Debug::Beep, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW,
+            WindowsProgramming::QueryUnbiasedInterruptTime,
+        },
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, w},
+};
+
+const CLASS: *const u16 = w!("EyeGuard.Native.Window");
+const LAYOUT: u32 = WM_APP + 1;
+const CLOSE: u32 = WM_APP + 2;
+const BLUR: u32 = WM_APP + 3;
+const CANCEL_DRAG: u32 = WM_APP + 4;
+
+struct Drag {
+    start: POINT,
+    origin: POINT,
+    moved: bool,
+}
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+fn win(ok: BOOL) {
+    assert!(ok != 0, "Windows: {}", std::io::Error::last_os_error());
+}
+fn now() -> u64 {
+    let mut ticks = 0;
+    unsafe {
+        win(QueryUnbiasedInterruptTime(&mut ticks));
+    }
+    ticks
+}
+
+pub fn report_error(error: &str) {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("EyeGuard");
+    let path = dir.join("error.log");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let saved = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&path, format!("{stamp}\n{error}\n")));
+    let message = match saved {
+        Ok(()) => format!("{error}\n\n错误记录：{}", path.display()),
+        Err(e) => format!("{error}\n\n写入错误记录失败：{e}"),
+    };
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(message).as_ptr(),
+            w!("EyeGuard — 程序发生错误"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+struct App {
+    monitor: HWND,
+    aura: HWND,
+    veil: HWND,
+    hud: HWND,
+    overlay: HWND,
+    menu: HWND,
+    capsule: Surface,
+    aura_surface: Surface,
+    veil_surface: Option<Surface>,
+    hud_surface: Surface,
+    shade: Option<Surface>,
+    popup: Option<Surface>,
+    home_position: POINT,
+    position: POINT,
+    work_area: RECT,
+    aura_rect: RECT,
+    dock: Dock,
+    drag: Option<Drag>,
+    desktop: RECT,
+    scale: f32,
+    session: Session,
+    rest: Option<(Rest, u64)>,
+    bedtime_config: BedtimeConfig,
+    bedtime: BedtimeSnapshot,
+    bedtime_night_id: Option<i64>,
+    bedtime_prev_stage: u8,
+    bedtime_curtain: bool,
+    bedtime_snooze_until: Option<u64>,
+    bedtime_snooze_duration: u64,
+    bedtime_snooze_count: u32,
+    bedtime_startup_grace_until: Option<u64>,
+    curtain_open_ticks: u64,
+    snooze_hold_mouse: bool,
+    snooze_hold_key: bool,
+    snooze_hold_progress: f32,
+    snooze_hover: bool,
+    veil_shown: bool,
+    veil_alpha: f32,
+    veil_presented_alpha: u8,
+    overlay_alpha: f32,
+    overlay_fade_out: Option<OverlayFadeOut>,
+    started: u64,
+    last_frame_tick: u64,
+    previous_work: u64,
+    close_hover: bool,
+    hovered: bool,
+    aura_shown: bool,
+    hud_shown: bool,
+    high_fps: bool,
+    selected: i32,
+    hover_segment: i32,
+    hover_bedtime_seg: i32,
+    startup_enabled: bool,
+    reminder_mode: ReminderMode,
+    system_muted: bool,
+    last_audio_check: u64,
+    anim: Animator,
+    sound: mpsc::Sender<usize>,
+}
+
+impl App {
+    fn effective_mode(&self) -> EffectiveMode {
+        self.reminder_mode.resolve(self.system_muted)
+    }
+
+    fn refresh_audio_state(&mut self, force: bool) {
+        if self.reminder_mode != ReminderMode::Auto && !force {
+            return;
+        }
+        let current = now();
+        if !force && current.saturating_sub(self.last_audio_check) < 20_000_000 {
+            return;
+        }
+        self.last_audio_check = current;
+        self.system_muted = crate::audio::is_system_muted();
+    }
+
+    fn set_timer_rate(&mut self, high: bool) {
+        if self.high_fps != high {
+            self.high_fps = high;
+            if high {
+                self.last_frame_tick = now();
+            }
+            unsafe {
+                assert_ne!(
+                    SetTimer(self.monitor, 1, if high { 25 } else { 1000 }, None),
+                    0
+                );
+            }
+        }
+    }
+
+    fn layout(&mut self) {
+        self.hovered = false;
+        self.anim.clear_hover();
+        self.set_hud_visible(false);
+        let (info, scale) = monitor_at(self.dock.anchor);
+        self.scale = scale;
+        self.work_area = info.rcWork;
+        let rect = self.dock.rect(info.rcWork, scale);
+        self.home_position = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        self.position = self.home_position;
+        self.layout_widget(rect);
+        self.layout_overlay();
+        self.render_work_frame(0.0);
+    }
+
+    fn worked(&self) -> u64 {
+        now().saturating_sub(self.started) / 10_000_000
+    }
+
+    fn reset(&mut self) {
+        self.started = now();
+        self.previous_work = 0;
+        self.anim.reset();
+        self.render_work_frame(0.0);
+        self.update_timer_cadence();
+    }
+
+    fn update_timer_cadence(&mut self) {
+        let overlay_animating = if self.overlay_active() {
+            self.overlay_alpha < 1.0
+                || self.snooze_hold_mouse
+                || self.snooze_hold_key
+                || self.snooze_hold_progress > 0.001
+        } else {
+            self.overlay_fade_out.is_some() || self.veil_animating()
+        };
+        let high = if self.bedtime_curtain {
+            overlay_animating
+        } else if self.rest.is_some() {
+            // Smooth ring + fade-in
+            self.overlay_alpha < 1.0
+        } else {
+            self.anim.needs_high_fps_with_bedtime(
+                self.worked(),
+                self.hovered,
+                overlay_animating,
+                self.bedtime_visual(now()),
+            )
+        };
+        self.set_timer_rate(high);
+    }
+
+    fn tick(&mut self) {
+        let tick_now = now();
+        let dt = (tick_now.saturating_sub(self.last_frame_tick) as f32 / 10_000_000.0)
+            .clamp(0.001, 0.12);
+        self.last_frame_tick = tick_now;
+
+        self.update_bedtime(tick_now, true);
+
+        if self.tick_overlay(tick_now, dt) {
+            return;
+        }
+
+        self.refresh_audio_state(false);
+        let worked = self.worked();
+        let suppress_eye_milestones = matches!(
+            self.bedtime.phase,
+            BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
+        );
+        if !suppress_eye_milestones {
+            for (index, threshold) in [
+                (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
+                (MILESTONE_OPTIMAL, WORK),
+                (MILESTONE_GOLDEN_LAST_MIN, GOLDEN_FINALE_START),
+                (MILESTONE_GOLDEN_LAST_30S, GOLDEN_FINAL_30_START),
+                (MILESTONE_OVERDUE, LIMIT),
+            ] {
+                if self.previous_work < threshold && worked >= threshold {
+                    self.refresh_audio_state(true);
+                    let mode = self.effective_mode();
+                    if mode == EffectiveMode::Sound {
+                        self.sound.send(index).unwrap();
+                    }
+                    self.anim.trigger_milestone(index, mode);
+                }
+            }
+        }
+        self.previous_work = worked;
+        self.render_work_frame(dt);
+        self.update_timer_cadence();
+    }
+
+    fn event(&mut self, message: &MSG) -> Result<bool, String> {
+        let window = message.hwnd;
+        let x = (message.lParam as u16 as i16) as f32 / self.scale;
+        let y = ((message.lParam >> 16) as u16 as i16) as f32 / self.scale;
+        if window == self.menu {
+            return self.menu_event(message, x, y);
+        }
+        if window == self.overlay {
+            self.overlay_event(message, x, y);
+            return Ok(true);
+        }
+        match message.message {
+            WM_TIMER if window == self.monitor => self.tick(),
+            LAYOUT if window == self.monitor && self.drag.is_none() => {
+                self.hide_menu();
+                self.layout();
+            }
+            _ if window == self.monitor => self.widget_event(message)?,
+            _ => (),
+        }
+        Ok(true)
+    }
+}
+
+// Window callbacks only enqueue work; application state has one owner in the message loop.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_CLOSE => {
+                PostMessageW(window, CLOSE, 0, 0);
+                0
+            }
+            WM_KILLFOCUS => {
+                PostMessageW(window, BLUR, wparam, 0);
+                0
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(window, CANCEL_DRAG, 0, 0);
+                0
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+                PostMessageW(window, LAYOUT, 0, 0);
+                0
+            }
+            WM_PAINT => {
+                ValidateRect(window, null());
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_SYSCOMMAND
+                if wparam as u32 & 0xfff0 == SC_MINIMIZE
+                    || wparam as u32 & 0xfff0 == SC_MAXIMIZE =>
+            {
+                0
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+struct Window(HWND);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // DestroyWindow also removes timers associated with this HWND.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Icon(HICON);
+
+impl Icon {
+    fn load(size: i32) -> Result<Self, String> {
+        let icon = unsafe {
+            LoadImageW(
+                GetModuleHandleW(null()),
+                1 as *const u16,
+                IMAGE_ICON,
+                size,
+                size,
+                if size == 0 { LR_DEFAULTSIZE } else { 0 },
+            )
+        };
+        if icon.is_null() {
+            return Err(format!("LoadImageW: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self(icon))
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.0) };
+    }
+}
+
+struct WindowClass {
+    // The registered class borrows the icon until UnregisterClassW.
+    _icon: Icon,
+    instance: HINSTANCE,
+}
+
+impl WindowClass {
+    fn register() -> Result<Self, String> {
+        let icon = Icon::load(0)?;
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: icon.0,
+            lpszClassName: CLASS,
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            return Err(format!(
+                "RegisterClassW: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self {
+            _icon: icon,
+            instance,
+        })
+    }
+
+    fn window(
+        &self,
+        title: *const u16,
+        owner: HWND,
+        tool: bool,
+        click_through: bool,
+    ) -> Result<Window, String> {
+        let mut style = WS_EX_LAYERED
+            | WS_EX_TOPMOST
+            | if tool {
+                WS_EX_TOOLWINDOW
+            } else {
+                WS_EX_APPWINDOW
+            };
+        if click_through {
+            style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        }
+        let window = unsafe {
+            CreateWindowExW(
+                style,
+                CLASS,
+                title,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                owner,
+                null_mut(),
+                self.instance,
+                null(),
+            )
+        };
+        if window.is_null() {
+            return Err(format!(
+                "CreateWindowExW: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Window(window))
+    }
+}
+
+impl Drop for WindowClass {
+    fn drop(&mut self) {
+        unsafe { UnregisterClassW(CLASS, self.instance) };
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        let mutex = CreateMutexW(null(), 0, w!("Local\\EyeGuard.Native"));
+        if mutex.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _mutex = OwnedHandle::from_raw_handle(mutex);
+        if already_running {
+            return Ok(());
+        }
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // Declare owners before App so its surfaces and borrowed window handles expire first.
+        let _gdiplus = GdiPlus::start()?;
+        let class = WindowClass::register()?;
+        // Debug builds expose a taskbar window so desktop automation can inspect the narrow capsule.
+        let monitor = class.window(w!("EyeGuard"), null_mut(), !cfg!(debug_assertions), false)?;
+        let aura = class.window(w!("EyeGuard — 光效"), null_mut(), true, true)?;
+        let veil = class.window(w!("EyeGuard — 夜幕"), null_mut(), true, true)?;
+        let hud = class.window(w!("EyeGuard — 状态"), monitor.0, true, true)?;
+        let overlay = class.window(w!("EyeGuard — 休息"), monitor.0, false, false)?;
+        let menu = class.window(
+            w!("EyeGuard — 菜单"),
+            monitor.0,
+            !cfg!(debug_assertions),
+            false,
+        )?;
+        let (sound, receiver) = mpsc::channel::<usize>();
+        std::thread::spawn(move || {
+            let tones: [&[(u32, u32)]; 9] = [
+                &[(880, 150)],
+                &[(880, 100), (1100, 100)],
+                &[(1047, 85), (1319, 85), (1568, 120)],
+                &[(1319, 75), (1568, 100)],
+                &[(440, 300)],
+                &[(1000, 400)],
+                // Descending soft lullaby intervals for bedtime wind-down / last call / curtain
+                &[(659, 120), (523, 180)],
+                &[(659, 100), (587, 100), (523, 180)],
+                &[(523, 130), (440, 130), (392, 240)],
+            ];
+            for kind in receiver {
+                if let Some(seq) = tones.get(kind) {
+                    for &(frequency, duration) in *seq {
+                        Beep(frequency, duration);
+                    }
+                }
+            }
+        });
+        let tick = now();
+        let bedtime_config = BedtimeConfig::load();
+        let bedtime = bedtime_config.evaluate(LocalClock::now());
+        let bedtime_prev_stage = App::bedtime_stage_code(bedtime.phase);
+        let bedtime_startup_grace_until = if bedtime.phase.is_past() {
+            Some(tick + 3 * 10_000_000)
+        } else {
+            None
+        };
+        let mut app = App {
+            monitor: monitor.0,
+            aura: aura.0,
+            veil: veil.0,
+            hud: hud.0,
+            overlay: overlay.0,
+            menu: menu.0,
+            capsule: Surface::try_new(14, 160, 1.0)?,
+            aura_surface: Surface::try_new(1, 1, 1.0)?,
+            veil_surface: None,
+            hud_surface: Surface::try_new(1, 1, 1.0)?,
+            shade: None,
+            popup: None,
+            home_position: POINT::default(),
+            position: POINT::default(),
+            work_area: RECT::default(),
+            aura_rect: RECT::default(),
+            dock: Dock::load(),
+            drag: None,
+            desktop: RECT::default(),
+            scale: 1.0,
+            session: Session::default(),
+            rest: None,
+            bedtime_config,
+            bedtime,
+            bedtime_night_id: Some(bedtime.night_id),
+            bedtime_prev_stage,
+            bedtime_curtain: false,
+            bedtime_snooze_until: None,
+            bedtime_snooze_duration: FIRST_SNOOZE_SECS,
+            bedtime_snooze_count: 0,
+            bedtime_startup_grace_until,
+            curtain_open_ticks: 0,
+            snooze_hold_mouse: false,
+            snooze_hold_key: false,
+            snooze_hold_progress: 0.0,
+            snooze_hover: false,
+            veil_shown: false,
+            veil_alpha: 0.0,
+            veil_presented_alpha: 0,
+            overlay_alpha: 0.0,
+            overlay_fade_out: None,
+            started: tick,
+            last_frame_tick: tick,
+            previous_work: 0,
+            close_hover: false,
+            hovered: false,
+            aura_shown: false,
+            hud_shown: false,
+            high_fps: false,
+            selected: -1,
+            hover_segment: -1,
+            hover_bedtime_seg: -1,
+            startup_enabled: false,
+            reminder_mode: ReminderMode::load(),
+            system_muted: crate::audio::is_system_muted(),
+            last_audio_check: tick,
+            anim: Animator::new(),
+            sound,
+        };
+        app.layout();
+        ShowWindow(monitor.0, SW_SHOWNOACTIVATE);
+        if SetTimer(monitor.0, 1, 1000, None) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        app.update_timer_cadence();
+        let mut message = MSG::default();
+        loop {
+            let status = GetMessageW(&mut message, null_mut(), 0, 0);
+            if status == -1 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            if status == 0 {
+                return Ok(());
+            }
+            match app.event(&message) {
+                Ok(false) => return Ok(()),
+                Ok(true) => (),
+                Err(error) => report_error(&error),
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_windows_and_class_are_released_on_early_return() {
+        let mut owner_hwnd = null_mut();
+        let mut child_hwnd = null_mut();
+        let result = (|| -> Result<(), String> {
+            let class = WindowClass::register()?;
+            let owner = class.window(w!("EyeGuard"), null_mut(), true, false)?;
+            let child = class.window(w!("EyeGuard"), owner.0, true, false)?;
+            owner_hwnd = owner.0;
+            child_hwnd = child.0;
+            Err("early return".to_owned())
+        })();
+
+        assert_eq!(result.unwrap_err(), "early return");
+        assert_eq!(unsafe { IsWindow(owner_hwnd) }, 0);
+        assert_eq!(unsafe { IsWindow(child_hwnd) }, 0);
+        let _class = WindowClass::register().unwrap();
+    }
+
+    #[test]
+    fn embedded_icon_loads_at_all_supplied_sizes() {
+        for size in [16, 24, 32, 48, 64, 128, 256] {
+            let _icon = Icon::load(size)
+                .unwrap_or_else(|error| panic!("Cannot load {size}px application icon: {error}"));
+        }
+    }
+}
