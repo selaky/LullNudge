@@ -48,7 +48,7 @@ Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Window
 
 构建工具链放在项目的 `.tools` 目录，使用 `scripts/build.ps1` 构建，输出 `release/LullNudge.exe`。构建还需将 GNU `windres`（随 MinGW-w64 或 w64devkit 提供）加入 `PATH`。
 
-`assets/lullnudge.ico` 在构建时嵌入 EXE，供文件资源管理器和程序窗口使用；发布时无需携带 `assets` 目录。更换图标后重新构建即可。
+`assets/lullnudge.ico` 与 `assets/lullnudge.manifest` 以及版本元数据在构建时自动嵌入 EXE，供文件资源管理器、系统兼容性声明与程序窗口使用；发布时无需携带 `assets` 目录。更换图标后重新构建即可。GitHub Actions 云端发布使用微软官方 `x86_64-pc-windows-msvc`（静态链接 CRT）构建，同时发布 `LullNudge.exe`（供应用内自动更新）与压缩包 `LullNudge-vX.Y.Z-windows-x64.zip`（方便浏览器下载）。
 
 首次克隆后，在项目根目录的 PowerShell 中准备工具链并构建：
 

@@ -19,50 +19,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Read and verify version from Cargo.toml
+        id: meta
         run: |
-          $tag = "${{ github.ref_name }}"
           $cargo = Get-Content -Raw -Path Cargo.toml
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw "Could not read version from Cargo.toml"
           }
-          $expected = "v$($Matches[1])"
-          if ($tag -ne $expected) {
-            throw "Tag '$tag' does not match Cargo.toml version '$expected'."
-          }
-
-      - name: Install Rust GNU toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable-x86_64-pc-windows-gnu
-
-      - name: Configure GNU linker and windres on PATH
-        run: |
-          $sysroot = (rustc --print sysroot).Trim()
-          $rustlibBin = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin'
-          if (Test-Path (Join-Path $rustlibBin 'rust-lld.exe')) {
-            Write-Host "Using rust-lld from $rustlibBin"
-            Add-Content -Path $env:GITHUB_PATH -Value $rustlibBin
-          }
-          if (Get-Command windres -ErrorAction SilentlyContinue) {
-            Write-Host "windres found: $((Get-Command windres).Source)"
-            exit 0
-          }
-          $candidates = @(
-            'C:\msys64\mingw64\bin',
-            'C:\msys64\ucrt64\bin',
-            'C:\ProgramData\mingw64\mingw64\bin',
-            'C:\Strawberry\c\bin'
-          )
-          foreach ($dir in $candidates) {
-            if (Test-Path (Join-Path $dir 'windres.exe')) {
-              Write-Host "Using windres from $dir"
-              Add-Content -Path $env:GITHUB_PATH -Value $dir
-              exit 0
+          $version = $Matches[1]
+          $expectedTag = "v$version"
+          if ("${{ github.ref }}".StartsWith('refs/tags/v')) {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -ne $expectedTag) {
+              throw "Tag '$tag' does not match Cargo.toml version '$expectedTag'."
             }
           }
-          throw "windres.exe was not found on the runner."
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$expectedTag"
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
 
       - name: Run unit tests
         run: cargo test --locked
@@ -74,10 +52,22 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = 'dist\LullNudge.exe'
+          $shaFile = 'dist\LullNudge.exe.sha256'
+          $zipFile = "dist\LullNudge-${{ steps.meta.outputs.tag }}-windows-x64.zip"
+
           Copy-Item -LiteralPath 'target\release\lull-nudge.exe' -Destination $exe -Force
+
+          $vi = (Get-Item -LiteralPath $exe).VersionInfo
+          Write-Host "Embedded VersionInfo: ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)"
+          if ($vi.ProductName -ne 'LullNudge') {
+            throw "Expected ProductName 'LullNudge' in embedded VersionInfo, got '$($vi.ProductName)'."
+          }
+
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText((Join-Path $PWD 'dist\LullNudge.exe.sha256'), "$hash  LullNudge.exe`n")
-          Get-Item $exe, 'dist\LullNudge.exe.sha256' | Format-Table Name, Length
+          [System.IO.File]::WriteAllText((Join-Path $PWD $shaFile), "$hash  LullNudge.exe`n")
+
+          Compress-Archive -Path $exe, $shaFile -DestinationPath $zipFile -Force
+          Get-Item $exe, $shaFile, $zipFile | Format-Table Name, Length
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -86,6 +76,7 @@ jobs:
           path: |
             dist/LullNudge.exe
             dist/LullNudge.exe.sha256
+            dist/LullNudge-*.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -93,11 +84,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
+          $zipFile = "dist/LullNudge-$tag-windows-x64.zip"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 --clobber
+            gh release upload $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile --clobber
           } else {
-            gh release create $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 `
+            gh release create $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile `
               --title "LullNudge $tag" `
               --generate-notes
           }
