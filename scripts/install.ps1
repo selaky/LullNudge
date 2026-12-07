@@ -46,11 +46,10 @@ if ($running.Count -gt 0) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$stagingBase = "$targetExe.$([guid]::NewGuid())"
-$newExe = "$stagingBase.new"
-$oldExe = "$stagingBase.old"
+$newExe = "$targetExe.new"
+$oldExe = "$targetExe.old"
 try {
-    [IO.File]::Copy($sourceExe, $newExe)
+    [IO.File]::Copy($sourceExe, $newExe, $true)
     if ([IO.File]::Exists($targetExe)) {
         [IO.File]::Replace($newExe, $targetExe, $oldExe)
     } else {
@@ -76,8 +75,6 @@ if ([IO.File]::Exists($oldExe)) {
         Write-Warning "Installed '$targetExe', but could not remove backup '$oldExe': $_"
     }
 }
-# Clean up any leftover in-app updater sidecars only after installation succeeds.
-Remove-Item -LiteralPath @("$targetExe.old", "$targetExe.new") -Force -ErrorAction SilentlyContinue
 
 $version = 'unknown'
 $cargo = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'Cargo.toml')
