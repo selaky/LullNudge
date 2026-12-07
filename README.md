@@ -39,7 +39,7 @@ Rust＋Win32／GDI+，Windows x64 独立可执行文件，运行依赖为 Window
 
 - `src/model.rs`：原有休息轮次和积分规则。
 - `src/bedtime.rs`：本地时钟就寝窗口计算、跨午夜周期标识、渐暗夜幕强度与注册表配置读写。
-- `src/audio.rs`：Windows Core Audio 系统静音检测与提醒模式注册表读写。
+- `src/audio.rs`：Windows Core Audio 系统静音检测、提醒模式注册表读写，以及基于内存 PCM WAV 合成与 `PlaySoundA` 的柔声提示音引擎。
 - `src/anim.rs`：光影动画引擎、色彩平滑过渡、探头/涟漪/粒子物理与超时三阶段状态机。
 - `src/native/`：原生界面与消息循环模块（`mod.rs` 窗口与事件分发、`gdi.rs` GDI+ 与资源封装、`geometry.rs` 显示器与停靠几何、`widget.rs` 液态玻璃胶囊/光效层/悬停卡片、`overlay.rs` 全屏休息遮罩/就寝幕布/夜幕、`menu.rs` 右键菜单）。
 - `src/autostart.rs`：通过系统服务读写自启项并检查生效结果。

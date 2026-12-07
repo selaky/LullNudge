@@ -9,7 +9,7 @@ use crate::{
         BedtimeVisual, MILESTONE_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_OVERDUE,
         MILESTONE_BEDTIME_WINDDOWN, Palette, ease_out_cubic,
     },
-    audio::EffectiveMode,
+    audio::{EffectiveMode, SoundCue},
     bedtime::{
         BedtimePhase, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS, LocalClock,
         format_overdue_duration, snooze_duration_secs, veil_intensity,
@@ -22,10 +22,6 @@ use windows_sys::Win32::{
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const SOUND_REST_DONE: usize = 5;
-const SOUND_BEDTIME_WINDDOWN: usize = 6;
-const SOUND_BEDTIME_LAST_CALL: usize = 7;
-const SOUND_BEDTIME_CURTAIN: usize = 8;
 const HOLD_CONFIRM_TICKS: u64 = (HOLD_CONFIRM_SECS * 10_000_000.0) as u64;
 
 #[derive(Clone, Copy)]
@@ -82,10 +78,10 @@ fn snooze_progress(fill: f32, start: Option<u64>, tick: u64, dt: f32) -> f32 {
     (fill - dt / 0.22).max(target)
 }
 
-fn bedtime_stage_cue(previous: &mut u8, stage: u8, can_play: bool) -> Option<(usize, usize)> {
+fn bedtime_stage_cue(previous: &mut u8, stage: u8, can_play: bool) -> Option<(SoundCue, usize)> {
     let cue = match stage {
-        1 if *previous < stage => Some((SOUND_BEDTIME_WINDDOWN, MILESTONE_BEDTIME_WINDDOWN)),
-        2 if *previous < stage => Some((SOUND_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_LAST_CALL)),
+        1 if *previous < stage => Some((SoundCue::BedtimeWindDown, MILESTONE_BEDTIME_WINDDOWN)),
+        2 if *previous < stage => Some((SoundCue::BedtimeLastCall, MILESTONE_BEDTIME_LAST_CALL)),
         _ => None,
     };
     if !can_play && cue.is_some() {
@@ -449,7 +445,7 @@ impl App {
         if natural {
             self.refresh_audio_state(true);
             if self.effective_mode() == EffectiveMode::Sound {
-                self.sound.send(SOUND_REST_DONE).unwrap();
+                self.sound.play(SoundCue::RestDone);
             }
         }
         self.update_timer_cadence();
@@ -483,7 +479,7 @@ impl App {
         if play_sound {
             self.refresh_audio_state(true);
             if self.effective_mode() == EffectiveMode::Sound {
-                self.sound.send(SOUND_BEDTIME_CURTAIN).unwrap();
+                self.sound.play(SoundCue::BedtimeCurtain);
             }
         }
         self.update_timer_cadence();
@@ -836,7 +832,7 @@ impl App {
             self.refresh_audio_state(true);
             let mode = self.effective_mode();
             if mode == EffectiveMode::Sound {
-                self.sound.send(sound).unwrap();
+                self.sound.play(sound);
             }
             self.anim.trigger_milestone(milestone, mode);
         }
@@ -1109,7 +1105,7 @@ mod tests {
         assert_eq!(previous, 0);
         assert_eq!(
             bedtime_stage_cue(&mut previous, 1, true),
-            Some((SOUND_BEDTIME_WINDDOWN, MILESTONE_BEDTIME_WINDDOWN))
+            Some((SoundCue::BedtimeWindDown, MILESTONE_BEDTIME_WINDDOWN))
         );
         assert_eq!(bedtime_stage_cue(&mut previous, 1, true), None);
 
@@ -1117,7 +1113,7 @@ mod tests {
         assert_eq!(previous, 1);
         assert_eq!(
             bedtime_stage_cue(&mut previous, 2, true),
-            Some((SOUND_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_LAST_CALL))
+            Some((SoundCue::BedtimeLastCall, MILESTONE_BEDTIME_LAST_CALL))
         );
 
         assert_eq!(bedtime_stage_cue(&mut previous, 1, true), None);
@@ -1129,7 +1125,7 @@ mod tests {
         assert_eq!(bedtime_stage_cue(&mut previous, 2, false), None);
         assert_eq!(
             bedtime_stage_cue(&mut previous, 2, true),
-            Some((SOUND_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_LAST_CALL))
+            Some((SoundCue::BedtimeLastCall, MILESTONE_BEDTIME_LAST_CALL))
         );
     }
 }

@@ -15,7 +15,7 @@ use crate::{
         Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
         MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
     },
-    audio::{EffectiveMode, ReminderMode},
+    audio::{EffectiveMode, ReminderMode, SoundCue, SoundPlayer},
     autostart,
     bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
     model::{BONUS, LIMIT, Rest, Session, WORK},
@@ -29,7 +29,6 @@ use std::{
     },
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
@@ -37,7 +36,7 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::ValidateRect,
         System::{
-            Diagnostics::Debug::Beep, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW,
+            LibraryLoader::GetModuleHandleW, Threading::CreateMutexW,
             WindowsProgramming::QueryUnbiasedInterruptTime,
         },
         UI::{
@@ -175,7 +174,7 @@ struct App {
     system_muted: bool,
     last_audio_check: u64,
     anim: Animator,
-    sound: mpsc::Sender<usize>,
+    sound: SoundPlayer,
 }
 
 impl App {
@@ -293,18 +292,26 @@ impl App {
             BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
         );
         if !suppress_work_milestones {
-            for (index, threshold) in [
-                (MILESTONE_GOLDEN_ENTER, WORK - BONUS),
-                (MILESTONE_OPTIMAL, WORK),
-                (MILESTONE_GOLDEN_LAST_MIN, GOLDEN_FINALE_START),
-                (MILESTONE_GOLDEN_LAST_30S, GOLDEN_FINAL_30_START),
-                (MILESTONE_OVERDUE, LIMIT),
+            for (index, cue, threshold) in [
+                (MILESTONE_GOLDEN_ENTER, SoundCue::GoldenEnter, WORK - BONUS),
+                (MILESTONE_OPTIMAL, SoundCue::OptimalRest, WORK),
+                (
+                    MILESTONE_GOLDEN_LAST_MIN,
+                    SoundCue::GoldenLastMin,
+                    GOLDEN_FINALE_START,
+                ),
+                (
+                    MILESTONE_GOLDEN_LAST_30S,
+                    SoundCue::GoldenLast30s,
+                    GOLDEN_FINAL_30_START,
+                ),
+                (MILESTONE_OVERDUE, SoundCue::Overdue, LIMIT),
             ] {
                 if self.previous_work < threshold && worked >= threshold {
                     self.refresh_audio_state(true);
                     let mode = self.effective_mode();
                     if mode == EffectiveMode::Sound {
-                        self.sound.send(index).unwrap();
+                        self.sound.play(cue);
                     }
                     self.anim.trigger_milestone(index, mode);
                 }
@@ -560,28 +567,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             !cfg!(debug_assertions),
             false,
         )?;
-        let (sound, receiver) = mpsc::channel::<usize>();
-        std::thread::spawn(move || {
-            let tones: [&[(u32, u32)]; 9] = [
-                &[(880, 150)],
-                &[(880, 100), (1100, 100)],
-                &[(1047, 85), (1319, 85), (1568, 120)],
-                &[(1319, 75), (1568, 100)],
-                &[(440, 300)],
-                &[(1000, 400)],
-                // Descending soft lullaby intervals for bedtime wind-down / last call / curtain
-                &[(659, 120), (523, 180)],
-                &[(659, 100), (587, 100), (523, 180)],
-                &[(523, 130), (440, 130), (392, 240)],
-            ];
-            for kind in receiver {
-                if let Some(seq) = tones.get(kind) {
-                    for &(frequency, duration) in *seq {
-                        Beep(frequency, duration);
-                    }
-                }
-            }
-        });
+        let sound = SoundPlayer::spawn();
         let tick = now();
         let bedtime_config = BedtimeConfig::load();
         let bedtime = bedtime_config.evaluate(LocalClock::now());

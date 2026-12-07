@@ -1,10 +1,20 @@
-use std::ptr::{null, null_mut};
-use windows::Win32::{
-    Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
-    Media::Audio::{
-        Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+use std::{
+    f64::consts::{FRAC_PI_2, PI, TAU},
+    ptr::{null, null_mut},
+    sync::mpsc,
+};
+use windows::{
+    Win32::{
+        Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        Media::Audio::{
+            Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundA,
+            SND_MEMORY, SND_NODEFAULT, SND_SYNC, eConsole, eRender,
+        },
+        System::Com::{
+            CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        },
     },
-    System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+    core::PCSTR,
 };
 use windows_sys::{
     Win32::{
@@ -16,6 +26,333 @@ use windows_sys::{
 
 const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
 const MODE_VALUE: *const u16 = w!("ReminderMode");
+const SAMPLE_RATE: u32 = 44_100;
+const CHANNELS: u16 = 2;
+const BITS_PER_SAMPLE: u16 = 16;
+const LEAD_SILENCE_SECS: f64 = 0.020;
+const TAIL_SILENCE_SECS: f64 = 0.035;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum SoundCue {
+    GoldenEnter = 0,
+    OptimalRest = 1,
+    GoldenLastMin = 2,
+    GoldenLast30s = 3,
+    Overdue = 4,
+    RestDone = 5,
+    BedtimeWindDown = 6,
+    BedtimeLastCall = 7,
+    BedtimeCurtain = 8,
+}
+
+impl SoundCue {
+    pub const ALL: [Self; 9] = [
+        Self::GoldenEnter,
+        Self::OptimalRest,
+        Self::GoldenLastMin,
+        Self::GoldenLast30s,
+        Self::Overdue,
+        Self::RestDone,
+        Self::BedtimeWindDown,
+        Self::BedtimeLastCall,
+        Self::BedtimeCurtain,
+    ];
+}
+
+pub struct SoundPlayer {
+    sender: mpsc::Sender<SoundCue>,
+}
+
+impl SoundPlayer {
+    pub fn spawn() -> Self {
+        let (sender, receiver) = mpsc::channel::<SoundCue>();
+        std::thread::spawn(move || {
+            let mut cache: [Option<Vec<u8>>; SoundCue::ALL.len()] = Default::default();
+            while let Ok(mut latest) = receiver.recv() {
+                // If multiple cues queued up (e.g., after sleep/wake), play the latest one.
+                while let Ok(next) = receiver.try_recv() {
+                    latest = next;
+                }
+                let wav = cache[latest as usize].get_or_insert_with(|| synthesize_cue_wav(latest));
+                play_wav_sync(wav);
+            }
+        });
+        Self { sender }
+    }
+
+    pub fn play(&self, cue: SoundCue) {
+        let _ = self.sender.send(cue);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Note {
+    start: f64,
+    duration: f64,
+    freq: f64,
+    gain: f64,
+    attack: f64,
+    decay_tau: f64,
+    pan: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Timbre {
+    harm2: f64,
+    harm2_decay: f64,
+    harm3: f64,
+    harm3_decay: f64,
+    sub_oct: f64,
+    sub_decay: f64,
+    shimmer_weight: f64,
+    shimmer_detune_hz: f64,
+    master_gain: f64,
+}
+
+const DAYTIME_CHIME: Timbre = Timbre {
+    harm2: 0.20,
+    harm2_decay: 0.42,
+    harm3: 0.055,
+    harm3_decay: 0.20,
+    sub_oct: 0.0,
+    sub_decay: 1.0,
+    shimmer_weight: 0.0,
+    shimmer_detune_hz: 0.0,
+    master_gain: 0.50,
+};
+
+const DAYTIME_GENTLE: Timbre = Timbre {
+    master_gain: 0.46,
+    ..DAYTIME_CHIME
+};
+
+const DAYTIME_WARM: Timbre = Timbre {
+    harm2: 0.16,
+    harm2_decay: 0.35,
+    harm3: 0.025,
+    harm3_decay: 0.15,
+    sub_oct: 0.08,
+    sub_decay: 0.80,
+    shimmer_weight: 0.04,
+    shimmer_detune_hz: 0.6,
+    master_gain: 0.48,
+};
+
+const NIGHT_LULLABY: Timbre = Timbre {
+    harm2: 0.09,
+    harm2_decay: 0.35,
+    harm3: 0.01,
+    harm3_decay: 0.15,
+    sub_oct: 0.12,
+    sub_decay: 0.85,
+    shimmer_weight: 0.06,
+    shimmer_detune_hz: 0.7,
+    master_gain: 0.36,
+};
+
+const NIGHT_CURTAIN: Timbre = Timbre {
+    master_gain: 0.38,
+    ..NIGHT_LULLABY
+};
+
+fn cue_spec(cue: SoundCue) -> (Timbre, &'static [Note]) {
+    // Standard equal-temperament frequencies (A4 = 440 Hz)
+    const C4: f64 = 261.63;
+    const E4: f64 = 329.63;
+    const F4: f64 = 349.23;
+    const G4: f64 = 392.00;
+    const A4: f64 = 440.00;
+    const C5: f64 = 523.25;
+    const E5: f64 = 659.25;
+    const G5: f64 = 783.99;
+    const B5: f64 = 987.77;
+    const C6: f64 = 1046.50;
+    const D6: f64 = 1174.66;
+
+    const GOLDEN_ENTER: &[Note] = &[
+        Note { start: 0.00, duration: 0.72, freq: C5, gain: 0.85, attack: 0.010, decay_tau: 0.22, pan: -0.14 },
+        Note { start: 0.13, duration: 0.85, freq: G5, gain: 1.00, attack: 0.010, decay_tau: 0.28, pan: 0.14 },
+    ];
+    const OPTIMAL_REST: &[Note] = &[
+        Note { start: 0.00, duration: 0.70, freq: E5, gain: 0.82, attack: 0.009, decay_tau: 0.21, pan: -0.18 },
+        Note { start: 0.11, duration: 0.75, freq: G5, gain: 0.90, attack: 0.009, decay_tau: 0.23, pan: 0.00 },
+        Note { start: 0.22, duration: 0.95, freq: C6, gain: 1.00, attack: 0.009, decay_tau: 0.31, pan: 0.18 },
+    ];
+    const GOLDEN_LAST_MIN: &[Note] = &[
+        Note { start: 0.00, duration: 0.62, freq: G5, gain: 0.82, attack: 0.008, decay_tau: 0.18, pan: -0.16 },
+        Note { start: 0.095, duration: 0.65, freq: B5, gain: 0.90, attack: 0.008, decay_tau: 0.20, pan: 0.00 },
+        Note { start: 0.19, duration: 0.85, freq: D6, gain: 1.00, attack: 0.008, decay_tau: 0.26, pan: 0.16 },
+    ];
+    const GOLDEN_LAST_30S: &[Note] = &[
+        Note { start: 0.00, duration: 0.55, freq: B5, gain: 0.86, attack: 0.007, decay_tau: 0.16, pan: -0.12 },
+        Note { start: 0.09, duration: 0.72, freq: D6, gain: 1.00, attack: 0.007, decay_tau: 0.23, pan: 0.12 },
+    ];
+    const OVERDUE: &[Note] = &[
+        Note { start: 0.00, duration: 0.85, freq: A4, gain: 0.92, attack: 0.014, decay_tau: 0.26, pan: -0.12 },
+        Note { start: 0.19, duration: 1.05, freq: E4, gain: 1.00, attack: 0.016, decay_tau: 0.35, pan: 0.12 },
+    ];
+    const REST_DONE: &[Note] = &[
+        Note { start: 0.00, duration: 0.90, freq: C5, gain: 0.78, attack: 0.010, decay_tau: 0.28, pan: -0.22 },
+        Note { start: 0.085, duration: 0.92, freq: E5, gain: 0.85, attack: 0.010, decay_tau: 0.29, pan: -0.07 },
+        Note { start: 0.17, duration: 0.95, freq: G5, gain: 0.92, attack: 0.010, decay_tau: 0.31, pan: 0.07 },
+        Note { start: 0.255, duration: 1.15, freq: B5, gain: 1.00, attack: 0.011, decay_tau: 0.38, pan: 0.22 },
+    ];
+    // Bedtime cues: warm, unhurried cradle chords instead of clipped descending beeps
+    const BEDTIME_WINDDOWN: &[Note] = &[
+        Note { start: 0.00, duration: 1.25, freq: F4, gain: 0.88, attack: 0.026, decay_tau: 0.42, pan: -0.18 },
+        Note { start: 0.22, duration: 1.20, freq: C5, gain: 0.82, attack: 0.026, decay_tau: 0.38, pan: 0.14 },
+        Note { start: 0.46, duration: 1.35, freq: A4, gain: 1.00, attack: 0.028, decay_tau: 0.48, pan: 0.00 },
+    ];
+    const BEDTIME_LAST_CALL: &[Note] = &[
+        Note { start: 0.00, duration: 1.15, freq: G4, gain: 0.86, attack: 0.028, decay_tau: 0.38, pan: -0.16 },
+        Note { start: 0.23, duration: 1.15, freq: A4, gain: 0.90, attack: 0.028, decay_tau: 0.38, pan: 0.14 },
+        Note { start: 0.46, duration: 1.45, freq: C4, gain: 0.74, attack: 0.038, decay_tau: 0.54, pan: -0.06 },
+        Note { start: 0.48, duration: 1.40, freq: E4, gain: 0.96, attack: 0.030, decay_tau: 0.50, pan: 0.04 },
+    ];
+    const BEDTIME_CURTAIN: &[Note] = &[
+        Note { start: 0.00, duration: 1.85, freq: C4, gain: 0.90, attack: 0.036, decay_tau: 0.65, pan: -0.20 },
+        Note { start: 0.18, duration: 1.70, freq: G4, gain: 0.84, attack: 0.034, decay_tau: 0.58, pan: 0.18 },
+        Note { start: 0.38, duration: 1.65, freq: E4, gain: 0.92, attack: 0.034, decay_tau: 0.58, pan: -0.08 },
+        Note { start: 0.62, duration: 1.55, freq: C5, gain: 0.52, attack: 0.042, decay_tau: 0.52, pan: 0.10 },
+    ];
+
+    match cue {
+        SoundCue::GoldenEnter => (DAYTIME_GENTLE, GOLDEN_ENTER),
+        SoundCue::OptimalRest => (DAYTIME_CHIME, OPTIMAL_REST),
+        SoundCue::GoldenLastMin => (DAYTIME_CHIME, GOLDEN_LAST_MIN),
+        SoundCue::GoldenLast30s => (DAYTIME_CHIME, GOLDEN_LAST_30S),
+        SoundCue::Overdue => (DAYTIME_WARM, OVERDUE),
+        SoundCue::RestDone => (DAYTIME_CHIME, REST_DONE),
+        SoundCue::BedtimeWindDown => (NIGHT_LULLABY, BEDTIME_WINDDOWN),
+        SoundCue::BedtimeLastCall => (NIGHT_LULLABY, BEDTIME_LAST_CALL),
+        SoundCue::BedtimeCurtain => (NIGHT_CURTAIN, BEDTIME_CURTAIN),
+    }
+}
+
+pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
+    let (timbre, notes) = cue_spec(cue);
+    let content_secs = notes
+        .iter()
+        .map(|n| n.start + n.duration)
+        .fold(0.0_f64, f64::max);
+    let total_secs = LEAD_SILENCE_SECS + content_secs + TAIL_SILENCE_SECS;
+    let total_frames = (total_secs * SAMPLE_RATE as f64).ceil() as usize;
+
+    let mut left = vec![0.0_f64; total_frames];
+    let mut right = vec![0.0_f64; total_frames];
+
+    for note in notes {
+        let start_frame = ((LEAD_SILENCE_SECS + note.start) * SAMPLE_RATE as f64).round() as usize;
+        let note_frames = (note.duration * SAMPLE_RATE as f64).ceil() as usize;
+        let taper = (note.duration * 0.16).clamp(0.08, 0.22);
+        let pan_angle = (note.pan.clamp(-1.0, 1.0) + 1.0) * 0.5 * FRAC_PI_2;
+        let left_pan = pan_angle.cos();
+        let right_pan = pan_angle.sin();
+        let w1 = TAU * note.freq;
+        let w2 = w1 * 2.0;
+        let w3 = w1 * 3.0;
+        let w_sub = w1 * 0.5;
+        let w_shim = TAU * (note.freq + timbre.shimmer_detune_hz);
+
+        for i in 0..note_frames {
+            let idx = start_frame + i;
+            if idx >= total_frames {
+                break;
+            }
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let attack_env = if t < note.attack {
+                0.5 * (1.0 - (PI * t / note.attack).cos())
+            } else {
+                1.0
+            };
+            let end_env = if t > note.duration - taper {
+                let u = ((note.duration - t) / taper).clamp(0.0, 1.0);
+                0.5 * (1.0 - (PI * u).cos())
+            } else {
+                1.0
+            };
+            let t_decay = (t - note.attack).max(0.0);
+            let base_decay = (-t_decay / note.decay_tau).exp();
+
+            let mut sample = (w1 * t).sin() * base_decay;
+            if timbre.harm2 > 0.0 {
+                sample += timbre.harm2
+                    * (w2 * t).sin()
+                    * (-t_decay / (note.decay_tau * timbre.harm2_decay)).exp();
+            }
+            if timbre.harm3 > 0.0 {
+                sample += timbre.harm3
+                    * (w3 * t).sin()
+                    * (-t_decay / (note.decay_tau * timbre.harm3_decay)).exp();
+            }
+            if timbre.sub_oct > 0.0 {
+                sample += timbre.sub_oct
+                    * (w_sub * t).sin()
+                    * (-t_decay / (note.decay_tau * timbre.sub_decay)).exp();
+            }
+            if timbre.shimmer_weight > 0.0 {
+                sample += timbre.shimmer_weight * (w_shim * t).sin() * base_decay;
+            }
+
+            let shaped = sample * note.gain * attack_env * end_env;
+            left[idx] += shaped * left_pan;
+            right[idx] += shaped * right_pan;
+        }
+    }
+
+    let peak = left
+        .iter()
+        .chain(right.iter())
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let scale = if peak > 1e-6 {
+        timbre.master_gain / peak
+    } else {
+        0.0
+    };
+
+    encode_pcm_wav(&left, &right, scale)
+}
+
+fn encode_pcm_wav(left: &[f64], right: &[f64], scale: f64) -> Vec<u8> {
+    let frames = left.len().min(right.len());
+    let data_bytes = (frames * CHANNELS as usize * (BITS_PER_SAMPLE as usize / 8)) as u32;
+    let byte_rate = SAMPLE_RATE * CHANNELS as u32 * (BITS_PER_SAMPLE as u32 / 8);
+    let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    wav.extend_from_slice(&CHANNELS.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..frames {
+        let l = (left[i] * scale * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+        let r = (right[i] * scale * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+        wav.extend_from_slice(&l.to_le_bytes());
+        wav.extend_from_slice(&r.to_le_bytes());
+    }
+    wav
+}
+
+fn play_wav_sync(wav: &[u8]) {
+    unsafe {
+        let _ = PlaySoundA(
+            PCSTR(wav.as_ptr()),
+            None,
+            SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+        );
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u32)]
@@ -184,5 +521,70 @@ mod tests {
         assert_eq!(ReminderMode::Sound.next(), ReminderMode::SilentVisual);
         assert_eq!(ReminderMode::SilentVisual.next(), ReminderMode::Auto);
         assert_eq!(ReminderMode::Auto.prev(), ReminderMode::SilentVisual);
+    }
+
+    #[test]
+    fn synthesized_cues_produce_valid_click_free_wavs() {
+        for cue in SoundCue::ALL {
+            let wav = synthesize_cue_wav(cue);
+            assert!(wav.len() > 44, "wav too short for {cue:?}");
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(&wav[12..16], b"fmt ");
+            assert_eq!(&wav[36..40], b"data");
+
+            let riff_size = u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize;
+            let data_size = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+            assert_eq!(riff_size + 8, wav.len());
+            assert_eq!(data_size + 44, wav.len());
+            assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+            assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), CHANNELS);
+            assert_eq!(
+                u32::from_le_bytes(wav[24..28].try_into().unwrap()),
+                SAMPLE_RATE
+            );
+
+            let samples: Vec<i16> = wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let lead_samples = (0.015 * SAMPLE_RATE as f64) as usize * CHANNELS as usize;
+            let tail_samples = (0.025 * SAMPLE_RATE as f64) as usize * CHANNELS as usize;
+            assert!(
+                samples[..lead_samples].iter().all(|&s| s == 0),
+                "expected leading silence for {cue:?}"
+            );
+            assert!(
+                samples[samples.len() - tail_samples..]
+                    .iter()
+                    .all(|&s| s == 0),
+                "expected trailing silence for {cue:?}"
+            );
+
+            let peak = samples.iter().map(|&s| s.unsigned_abs()).max().unwrap();
+            assert!(
+                peak > 8_000 && peak < 20_000,
+                "unexpected peak {peak} for {cue:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bedtime_cues_are_gentler_and_longer_than_daytime_cues() {
+        let peak_of = |cue| {
+            let wav = synthesize_cue_wav(cue);
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap()
+        };
+        assert!(peak_of(SoundCue::BedtimeWindDown) < peak_of(SoundCue::OptimalRest));
+        assert!(peak_of(SoundCue::BedtimeLastCall) < peak_of(SoundCue::OptimalRest));
+        assert!(peak_of(SoundCue::BedtimeCurtain) < peak_of(SoundCue::OptimalRest));
+        assert!(
+            synthesize_cue_wav(SoundCue::BedtimeCurtain).len()
+                > synthesize_cue_wav(SoundCue::GoldenEnter).len()
+        );
     }
 }
