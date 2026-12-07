@@ -17,47 +17,67 @@ if (-not (Test-Path -LiteralPath $sourceExe)) {
     throw "Build output not found: $sourceExe"
 }
 
+$InstallDir = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir))
 $targetExe = Join-Path $InstallDir 'LullNudge.exe'
 
-# Stop any running LullNudge instance so the target executable can be replaced cleanly.
-$running = @(Get-Process -Name 'LullNudge' -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name 'LullNudge' -ErrorAction SilentlyContinue | Where-Object {
+    $path = try { $_.Path } catch { $null }
+    $path -and [string]::Equals([IO.Path]::GetFullPath($path), $targetExe, [StringComparison]::OrdinalIgnoreCase)
+})
 if ($running.Count -gt 0) {
     Write-Host "Stopping running LullNudge ($($running.Count) process(es))..."
     foreach ($proc in $running) {
+        if ($proc.HasExited) { continue }
         try {
-            $null = $proc.CloseMainWindow()
+            if ($proc.CloseMainWindow() -and $proc.WaitForExit(2000)) { continue }
         } catch {
+            # Fall back to a forced stop if the window could not be closed.
         }
-    }
-    $deadline = (Get-Date).AddSeconds(2)
-    while ((Get-Date) -lt $deadline) {
-        $alive = @(Get-Process -Name 'LullNudge' -ErrorAction SilentlyContinue)
-        if ($alive.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 100
-    }
-    $stillAlive = @(Get-Process -Name 'LullNudge' -ErrorAction SilentlyContinue)
-    if ($stillAlive.Count -gt 0) {
-        $stillAlive | Stop-Process -Force -ErrorAction SilentlyContinue
-        $deadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $deadline) {
-            $alive = @(Get-Process -Name 'LullNudge' -ErrorAction SilentlyContinue)
-            if ($alive.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 100
+        try {
+            if (-not $proc.HasExited) { $proc.Kill() }
+        } catch {
+            if (-not $proc.HasExited) { throw }
+        }
+        if (-not $proc.WaitForExit(5000)) {
+            throw "LullNudge (PID $($proc.Id)) did not exit: $targetExe"
         }
     }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-# Clean up any leftover updater sidecar files from earlier in-app updates.
-foreach ($suffix in @('.old', '.new')) {
-    $stale = "$targetExe$suffix"
-    if (Test-Path -LiteralPath $stale) {
-        Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+$stagingBase = "$targetExe.$([guid]::NewGuid())"
+$newExe = "$stagingBase.new"
+$oldExe = "$stagingBase.old"
+try {
+    [IO.File]::Copy($sourceExe, $newExe)
+    if ([IO.File]::Exists($targetExe)) {
+        [IO.File]::Replace($newExe, $targetExe, $oldExe)
+    } else {
+        [IO.File]::Move($newExe, $targetExe)
+    }
+} catch {
+    $installError = $_
+    if ([IO.File]::Exists($oldExe) -and -not [IO.File]::Exists($targetExe)) {
+        try {
+            [IO.File]::Move($oldExe, $targetExe)
+        } catch {
+            throw "Failed to install '$targetExe': $installError. Failed to restore '$oldExe': $_"
+        }
+    }
+    throw $installError
+} finally {
+    Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
+}
+if ([IO.File]::Exists($oldExe)) {
+    try {
+        Remove-Item -LiteralPath $oldExe -Force
+    } catch {
+        Write-Warning "Installed '$targetExe', but could not remove backup '$oldExe': $_"
     }
 }
-
-Copy-Item -LiteralPath $sourceExe -Destination $targetExe -Force
+# Clean up any leftover in-app updater sidecars only after installation succeeds.
+Remove-Item -LiteralPath @("$targetExe.old", "$targetExe.new") -Force -ErrorAction SilentlyContinue
 
 $version = 'unknown'
 $cargo = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'Cargo.toml')

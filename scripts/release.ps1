@@ -9,7 +9,8 @@ $repoRoot = Split-Path $PSScriptRoot -Parent
 Set-Location $repoRoot
 
 $cleanVersion = $Version.Trim().TrimStart('v', 'V')
-if ($cleanVersion -notmatch '^\d+\.\d+\.\d+$') {
+$semVerPattern = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+if ($cleanVersion -notmatch $semVerPattern) {
     throw "Invalid version '$Version'. Expected semantic version such as 1.0.1 or v1.0.1."
 }
 $tag = "v$cleanVersion"
@@ -31,15 +32,23 @@ if ($existingLocal) {
 
 $cargoPath = Join-Path $repoRoot 'Cargo.toml'
 $cargoContent = [System.IO.File]::ReadAllText($cargoPath)
-$updatedCargo = [regex]::Replace(
-    $cargoContent,
-    '(?m)^(version\s*=\s*")[^"]+(")',
-    "`${1}$cleanVersion`${2}",
-    1
-)
-if ($updatedCargo -eq $cargoContent) {
-    throw "Cargo.toml is already at version $cleanVersion or version field was not found."
+$versionField = [regex]'(?m)^(version\s*=\s*")([^"]+)(")'
+$currentVersion = $versionField.Match($cargoContent).Groups[2].Value
+if ($currentVersion -notmatch $semVerPattern) {
+    throw "Could not read an X.Y.Z version from Cargo.toml (found '$currentVersion')."
 }
+
+$newParts = [uint64[]]($cleanVersion.Split('.'))
+$currentParts = [uint64[]]($currentVersion.Split('.'))
+for ($i = 0; $i -lt $newParts.Length; $i++) {
+    $comparison = $newParts[$i].CompareTo($currentParts[$i])
+    if ($comparison -ne 0) { break }
+}
+if ($comparison -le 0) {
+    throw "Release version '$cleanVersion' must be greater than current version '$currentVersion'."
+}
+
+$updatedCargo = $versionField.Replace($cargoContent, "`${1}$cleanVersion`${3}", 1)
 [System.IO.File]::WriteAllText($cargoPath, $updatedCargo, (New-Object System.Text.UTF8Encoding($false)))
 
 $env:RUSTUP_HOME = Join-Path $repoRoot '.tools\rustup'
@@ -62,7 +71,7 @@ if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
 if ($NoPush) {
     Write-Host "Prepared release commit and tag $tag locally (skipped push due to -NoPush)."
 } else {
-    git push origin main $tag
+    git push --atomic origin main $tag
     if ($LASTEXITCODE -ne 0) { throw 'git push failed.' }
     Write-Host "Pushed main and $tag. GitHub Actions will build and publish the release shortly."
 }
