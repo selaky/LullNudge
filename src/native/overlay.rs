@@ -2,6 +2,7 @@ use super::{
     App, BLUR, CANCEL_DRAG, CLOSE,
     gdi::Surface,
     geometry::{OverlayViewport, monitor_rects},
+    menu::menu_blocks_bedtime,
     now, win,
 };
 use crate::{
@@ -76,6 +77,16 @@ fn snooze_progress(fill: f32, start: Option<u64>, tick: u64, dt: f32) -> f32 {
         (tick.saturating_sub(start) as f32 / HOLD_CONFIRM_TICKS as f32).min(1.0)
     });
     (fill - dt / 0.22).max(target)
+}
+
+fn bedtime_curtain_due(phase: BedtimePhase, snooze_until: Option<u64>, tick_now: u64) -> bool {
+    phase.is_past() && snooze_until.is_none_or(|until| tick_now >= until)
+}
+
+fn rest_close_requested(message: &MSG, rest_active: bool) -> bool {
+    rest_active
+        && (message.message == CLOSE
+            || (message.message == WM_KEYDOWN && message.wParam as u16 == VK_SPACE))
 }
 
 fn bedtime_stage_cue(previous: &mut u8, stage: u8, can_play: bool) -> Option<(SoundCue, usize)> {
@@ -241,6 +252,11 @@ impl App {
                 }
             }
         }
+        if !show {
+            self.veil_surface = None;
+            self.veil_alpha = 0.0;
+            self.veil_presented_alpha = 0;
+        }
     }
 
     pub(super) fn tick_overlay(&mut self, tick_now: u64, dt: f32) -> bool {
@@ -331,12 +347,7 @@ impl App {
         }
 
         if self.veil_alpha <= 0.004 {
-            self.veil_alpha = 0.0;
-            self.veil_presented_alpha = 0;
             self.set_veil_visible(false);
-            if !self.bedtime.phase.is_past() {
-                self.veil_surface = None;
-            }
             return;
         }
 
@@ -451,9 +462,11 @@ impl App {
         self.update_timer_cadence();
     }
 
-    pub(super) fn begin_bedtime_curtain(&mut self, play_sound: bool) {
-        if self.bedtime_curtain || self.rest.is_some() {
-            return;
+    pub(super) fn try_begin_bedtime_curtain(&mut self, tick_now: u64, play_sound: bool) -> bool {
+        if self.overlay_active()
+            || !bedtime_curtain_due(self.bedtime.phase, self.bedtime_snooze_until, tick_now)
+        {
+            return false;
         }
         self.hide_menu();
         self.hovered = false;
@@ -461,8 +474,6 @@ impl App {
         self.set_hud_visible(false);
         self.set_aura_visible(false);
         self.set_veil_visible(false);
-        self.veil_alpha = 0.0;
-        self.veil_presented_alpha = 0;
         self.overlay_fade_out = None;
         self.overlay_alpha = 0.04;
         self.bedtime_curtain = true;
@@ -483,6 +494,7 @@ impl App {
             }
         }
         self.update_timer_cadence();
+        true
     }
 
     fn close_bedtime_curtain(&mut self) {
@@ -836,16 +848,14 @@ impl App {
             }
             self.anim.trigger_milestone(milestone, mode);
         }
-        if can_play
-            && snap.phase.is_past()
+        if allow_auto_trigger
+            && self.overlay_fade_out.is_none()
+            && !menu_blocks_bedtime(self.menu_last_activity, tick_now)
             && self
                 .bedtime_startup_grace_until
                 .is_none_or(|until| tick_now >= until)
-            && self
-                .bedtime_snooze_until
-                .is_none_or(|until| tick_now >= until)
         {
-            self.begin_bedtime_curtain(true);
+            self.try_begin_bedtime_curtain(tick_now, true);
         }
         self.sync_open_menu_bedtime();
     }
@@ -900,8 +910,7 @@ impl App {
 
     pub(super) fn overlay_event(&mut self, message: &MSG) {
         match message.message {
-            CLOSE if self.bedtime_curtain => self.commit_bedtime_snooze(),
-            CLOSE if self.rest.is_some() => self.finish_rest(false),
+            _ if rest_close_requested(message, self.rest.is_some()) => self.finish_rest(false),
             WM_LBUTTONDOWN if self.bedtime_curtain && self.snooze_hit(message.pt) => {
                 if self.snooze_hold_started.is_none() {
                     self.snooze_hold_started = Some(now());
@@ -980,9 +989,6 @@ impl App {
                 self.cancel_snooze_hold();
                 self.update_timer_cadence();
             }
-            WM_KEYDOWN if self.rest.is_some() && message.wParam as u16 == VK_SPACE => {
-                self.finish_rest(false);
-            }
             _ => (),
         }
     }
@@ -991,6 +997,36 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_can_start_normal_rest_until_bedtime_snooze_expires() {
+        let past = BedtimePhase::PastBedtime { overdue_secs: 15 };
+        let deadline = 10_000_000;
+        assert!(bedtime_curtain_due(past, None, deadline - 1));
+        assert!(!bedtime_curtain_due(past, Some(deadline), deadline - 1));
+        assert!(bedtime_curtain_due(past, Some(deadline), deadline));
+        assert!(bedtime_curtain_due(past, Some(deadline), deadline + 1));
+        assert!(!bedtime_curtain_due(BedtimePhase::Daytime, None, deadline));
+        assert!(!bedtime_curtain_due(BedtimePhase::Off, None, deadline));
+    }
+
+    #[test]
+    fn close_ends_normal_rest_but_cannot_dismiss_bedtime_curtain() {
+        let close = MSG {
+            message: CLOSE,
+            ..Default::default()
+        };
+        assert!(rest_close_requested(&close, true));
+        assert!(!rest_close_requested(&close, false));
+
+        let space = MSG {
+            message: WM_KEYDOWN,
+            wParam: VK_SPACE as usize,
+            ..Default::default()
+        };
+        assert!(rest_close_requested(&space, true));
+        assert!(!rest_close_requested(&space, false));
+    }
 
     #[test]
     fn both_overlay_buttons_fit_and_hit_on_their_own_monitor() {

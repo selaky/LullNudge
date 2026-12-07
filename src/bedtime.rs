@@ -12,6 +12,7 @@ const ENABLED_VALUE: *const u16 = w!("BedtimeEnabled");
 const MINUTES_VALUE: *const u16 = w!("BedtimeMinutes");
 // The old value stored a scheduled timestamp, not a civil day.
 const SKIPPED_VALUE: *const u16 = w!("BedtimeSkippedNightDay");
+const DAY_SECS: i64 = 24 * 3600;
 const NIGHT_CUTOFF_SECS: i64 = 5 * 3600;
 
 pub const DEFAULT_BEDTIME_MINUTES: u32 = 23 * 60;
@@ -129,17 +130,17 @@ impl BedtimeConfig {
     pub fn evaluate(self, clock: LocalClock) -> BedtimeSnapshot {
         let bedtime_secs = (self.minutes % 1440) as i64 * 60;
         let now_secs = clock.time_of_day_secs();
-        let mut delta = now_secs - bedtime_secs;
-        if delta >= NIGHT_WINDOW_AFTER_SECS {
-            delta -= 86_400;
-        } else if delta < NIGHT_WINDOW_AFTER_SECS - 86_400 {
-            delta += 86_400;
-        }
-        let before_cutoff = now_secs < NIGHT_CUTOFF_SECS;
-        let night_id = clock.civil_days() - i64::from(before_cutoff);
-        // After rollover, do not revive the previous cycle's overdue reminder.
-        let in_evening_window = delta >= -WINDDOWN_SECS
-            && (before_cutoff || now_secs - delta >= NIGHT_CUTOFF_SECS);
+        // Pick the latest scheduled bedtime whose wind-down has started.
+        let delta = (now_secs - bedtime_secs + WINDDOWN_SECS).rem_euclid(DAY_SECS) - WINDDOWN_SECS;
+        let in_evening_window = delta < NIGHT_WINDOW_AFTER_SECS;
+        // The whole occurrence belongs to the night in which its wind-down began.
+        // Outside the window, keep the civil night so same-night edits preserve skips.
+        let night_anchor = if in_evening_window {
+            now_secs - delta - WINDDOWN_SECS
+        } else {
+            now_secs
+        };
+        let night_id = clock.civil_days() + (night_anchor - NIGHT_CUTOFF_SECS).div_euclid(DAY_SECS);
         let skipped_tonight = self.skipped_night == Some(night_id);
 
         let phase = if !self.enabled || skipped_tonight {
@@ -413,21 +414,94 @@ mod tests {
     }
 
     #[test]
-    fn changing_bedtime_after_midnight_keeps_the_same_night_until_cutoff() {
+    fn changing_bedtime_across_midnight_keeps_skip_until_the_edited_window_ends() {
         let mut cfg = BedtimeConfig::default();
         let night_id = cfg.evaluate(clk(2026, 12, 31, 23, 10, 0)).night_id;
         cfg.skipped_night = Some(night_id);
 
         cfg.step_minutes(90); // 00:30
-        let early = cfg.evaluate(clk(2027, 1, 1, 4, 59, 59));
-        assert_eq!(early.night_id, night_id);
-        assert!(early.skipped_tonight);
+        for clock in [
+            clk(2026, 12, 31, 23, 10, 0), // Before the edited wind-down.
+            clk(2027, 1, 1, 0, 30, 0),
+            clk(2027, 1, 1, 4, 59, 59),
+            clk(2027, 1, 1, 5, 0, 0),
+            clk(2027, 1, 1, 6, 29, 59),
+        ] {
+            let snap = cfg.evaluate(clock);
+            assert_eq!(snap.night_id, night_id);
+            assert!(snap.skipped_tonight);
+            assert_eq!(snap.phase, BedtimePhase::Off);
+        }
 
-        let morning = cfg.evaluate(clk(2027, 1, 1, 5, 0, 0));
+        let morning = cfg.evaluate(clk(2027, 1, 1, 6, 30, 0));
         assert_eq!(morning.night_id, night_id + 1);
         assert!(!morning.skipped_tonight);
         assert_eq!(morning.phase, BedtimePhase::Daytime);
         assert!(!morning.in_evening_window);
+    }
+
+    #[test]
+    fn reminders_near_five_keep_their_night_and_full_overdue_window() {
+        use BedtimePhase::*;
+
+        let at = |minutes: u32, second| clk(2026, 12, 5, minutes / 60, minutes % 60, second);
+        for (minutes, at_five) in [
+            (4 * 60 + 45, PastBedtime { overdue_secs: 900 }),
+            (5 * 60, PastBedtime { overdue_secs: 0 }),
+            (
+                5 * 60 + 15,
+                WindDown {
+                    remaining_secs: 900,
+                },
+            ),
+        ] {
+            let mut cfg = BedtimeConfig {
+                minutes,
+                ..BedtimeConfig::default()
+            };
+            let winddown = cfg.evaluate(at(minutes - 30, 0));
+            assert_eq!(
+                winddown.phase,
+                WindDown {
+                    remaining_secs: 1800
+                }
+            );
+            assert_eq!(winddown.night_id, clk(2026, 12, 4, 0, 0, 0).civil_days());
+
+            for (clock, phase) in [
+                (
+                    at(minutes - 5, 0),
+                    LastCall {
+                        remaining_secs: 300,
+                    },
+                ),
+                (at(5 * 60, 0), at_five),
+                (at(minutes, 0), PastBedtime { overdue_secs: 0 }),
+                (
+                    at(minutes + 6 * 60 - 1, 59),
+                    PastBedtime {
+                        overdue_secs: 6 * 3600 - 1,
+                    },
+                ),
+            ] {
+                let snap = cfg.evaluate(clock);
+                assert_eq!(snap.phase, phase);
+                assert!(snap.in_evening_window);
+                assert_eq!(snap.night_id, winddown.night_id);
+            }
+
+            // A skip at 04:45 survives 05:00 and the rest of the window.
+            cfg.skipped_night = Some(cfg.evaluate(at(4 * 60 + 45, 0)).night_id);
+            for clock in [at(5 * 60, 0), at(minutes + 6 * 60 - 1, 59)] {
+                let snap = cfg.evaluate(clock);
+                assert_eq!(snap.phase, Off);
+                assert!(snap.skipped_tonight);
+            }
+            let ended = cfg.evaluate(at(minutes + 6 * 60, 0));
+            assert_eq!(ended.phase, Daytime);
+            assert_eq!(ended.night_id, winddown.night_id + 1);
+            assert!(!ended.skipped_tonight);
+        }
     }
 
     #[test]

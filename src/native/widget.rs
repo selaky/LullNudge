@@ -1072,10 +1072,10 @@ impl App {
                     if self.pending_layout {
                         self.layout();
                     }
-                    if message.message == WM_LBUTTONUP {
-                        if self.bedtime.phase.is_past() {
-                            self.begin_bedtime_curtain(false);
-                        } else {
+                    if message.message == WM_LBUTTONUP && !self.overlay_active() {
+                        let tick_now = now();
+                        self.update_bedtime(tick_now, false);
+                        if !self.try_begin_bedtime_curtain(tick_now, false) {
                             self.begin_rest();
                         }
                     }

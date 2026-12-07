@@ -26,6 +26,11 @@ const SWITCH_WIDTH: f32 = 32.0;
 const SWITCH_HEIGHT: f32 = 18.0;
 const STEPPER_BUTTON_WIDTH: f32 = 36.0;
 const STEPPER_GAP: f32 = 2.0;
+const MENU_GRACE_TICKS: u64 = 15 * 10_000_000;
+
+pub(super) fn menu_blocks_bedtime(last_activity: Option<u64>, tick_now: u64) -> bool {
+    last_activity.is_some_and(|last| tick_now.saturating_sub(last) < MENU_GRACE_TICKS)
+}
 
 const REMINDER_MODES: [(&str, ReminderMode); 3] = [
     ("自动", ReminderMode::Auto),
@@ -409,6 +414,7 @@ impl App {
             SetForegroundWindow(self.menu);
             SetFocus(self.menu);
         }
+        self.menu_last_activity = Some(now());
     }
 
     pub(super) fn drain_background_completions(&mut self) -> bool {
@@ -456,6 +462,7 @@ impl App {
             ShowWindow(self.menu, SW_HIDE);
         }
         self.popup = None;
+        self.menu_last_activity = None;
     }
 
     pub(super) fn draw_menu(&self) {
@@ -1175,6 +1182,14 @@ impl App {
 
     pub(super) fn menu_event(&mut self, message: &MSG, x: f32, y: f32) -> Result<bool, String> {
         let window = message.hwnd;
+        if self.popup.is_some()
+            && matches!(
+                message.message,
+                WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+            )
+        {
+            self.menu_last_activity = Some(now());
+        }
         match message.message {
             CLOSE => self.hide_menu(),
             WM_LBUTTONUP if self.popup.is_some() => {
@@ -1273,6 +1288,20 @@ impl App {
 mod tests {
     use super::*;
     use crate::bedtime::LocalClock;
+
+    #[test]
+    fn menu_grace_expires_fifteen_seconds_after_opening_or_last_input() {
+        let second = 10_000_000;
+        let opened = 10 * second;
+        let input = opened + 12 * second;
+        let first_deadline = opened + 15 * second;
+        assert!(!menu_blocks_bedtime(None, opened));
+        assert!(menu_blocks_bedtime(Some(opened), first_deadline - 1));
+        assert!(!menu_blocks_bedtime(Some(opened), first_deadline));
+        assert!(menu_blocks_bedtime(Some(input), first_deadline));
+        assert!(menu_blocks_bedtime(Some(input), input + 15 * second - 1));
+        assert!(!menu_blocks_bedtime(Some(input), input + 15 * second));
+    }
 
     fn model_at(config: BedtimeConfig, day: u32, hour: u32, minute: u32, second: u32) -> MenuModel {
         let clock = LocalClock {
