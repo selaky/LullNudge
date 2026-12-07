@@ -2,13 +2,10 @@ use super::{wide, win};
 use crate::anim::Palette;
 use std::result::Result::Ok;
 use std::{mem::size_of, ptr::null_mut};
-use windows_sys::{
-    Win32::{
-        Foundation::{HWND, POINT, SIZE},
-        Graphics::{Gdi::*, GdiPlus::*},
-        UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
-    },
-    core::w,
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT, SIZE},
+    Graphics::{Gdi::*, GdiPlus::*},
+    UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
 
 fn gdip(status: Status) {
@@ -100,23 +97,6 @@ impl Path {
 
     fn ptr(&self) -> *mut GpPath {
         self.0.ptr
-    }
-}
-
-struct SelectedFont {
-    dc: HDC,
-    font: HFONT,
-    previous: HGDIOBJ,
-}
-
-impl Drop for SelectedFont {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.previous.is_null() {
-                SelectObject(self.dc, self.previous);
-            }
-            DeleteObject(self.font);
-        }
     }
 }
 
@@ -721,44 +701,6 @@ impl Surface {
 
     pub(super) fn present(&self, window: HWND, x: i32, y: i32) {
         self.present_alpha(window, x, y, 255);
-    }
-
-    pub(super) fn menu_width(&self, text: &str) -> f32 {
-        unsafe {
-            let font = CreateFontW(
-                -(13.0 * self.scale).round() as i32,
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                0,
-                0,
-                w!("Microsoft YaHei UI"),
-            );
-            assert!(!font.is_null());
-            let mut font = SelectedFont {
-                dc: self.dc,
-                font,
-                previous: null_mut(),
-            };
-            font.previous = SelectObject(self.dc, font.font);
-            assert!(!font.previous.is_null(), "{}", handle_error("SelectObject"));
-            let text = wide(text);
-            let mut extent = SIZE::default();
-            win(GetTextExtentPoint32W(
-                self.dc,
-                text.as_ptr(),
-                (text.len() - 1) as i32,
-                &mut extent,
-            ));
-            extent.cx as f32 / self.scale + 48.0
-        }
     }
 }
 

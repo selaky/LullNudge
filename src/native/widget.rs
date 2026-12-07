@@ -997,6 +997,7 @@ impl App {
         let window = message.hwnd;
         match message.message {
             WM_LBUTTONDOWN if !self.overlay_active() => {
+                self.right_down = false;
                 self.hide_menu();
                 self.hovered = false;
                 self.anim.clear_hover();
@@ -1080,7 +1081,36 @@ impl App {
                     }
                 }
             }
-            WM_RBUTTONDOWN if !self.overlay_active() && self.drag.is_none() => self.show_menu(),
+            WM_RBUTTONDOWN if !self.overlay_active() && self.drag.is_none() => {
+                self.right_down = true;
+                unsafe {
+                    SetCapture(self.monitor);
+                }
+            }
+            WM_RBUTTONUP if self.right_down => {
+                self.right_down = false;
+                unsafe {
+                    if GetCapture() == self.monitor {
+                        ReleaseCapture();
+                    }
+                }
+                let margin = (6.0 * self.scale).round() as i32;
+                let in_bounds = message.pt.x >= self.position.x - margin
+                    && message.pt.x <= self.position.x + self.capsule.width + margin
+                    && message.pt.y >= self.position.y - margin
+                    && message.pt.y <= self.position.y + self.capsule.height + margin;
+                if in_bounds && !self.overlay_active() && self.drag.is_none() {
+                    self.show_menu();
+                }
+            }
+            CANCEL_DRAG if self.right_down => {
+                self.right_down = false;
+                unsafe {
+                    if GetCapture() == self.monitor {
+                        ReleaseCapture();
+                    }
+                }
+            }
             _ => (),
         }
         Ok(())
