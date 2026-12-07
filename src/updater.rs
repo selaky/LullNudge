@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -25,6 +25,9 @@ const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 16 * 1024;
 const MAX_BINARY_BYTES: usize = 16 * 1024 * 1024;
 const MIN_BINARY_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 5;
+const MISSING_SHA256: &str = "发布信息缺少 SHA-256 校验值，已取消更新";
+const INVALID_PE64: &str = "下载的更新包不是有效的 64 位程序，已取消更新";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -86,7 +89,7 @@ pub enum State {
     UpToDate { manual: bool },
     Available(ReleaseInfo),
     Updating(Version),
-    ReadyToRestart(PathBuf),
+    ReadyToRestart(ReleaseInfo),
     NoRelease,
     CheckFailed(String),
     UpdateFailed(ReleaseInfo, String),
@@ -95,20 +98,22 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollOutcome {
     None,
+    Changed,
     Restart(PathBuf),
     Error(String),
 }
 
 #[derive(Debug)]
 enum Request {
+    Cleanup,
     Check,
-    Install(ReleaseInfo),
+    Install { release: ReleaseInfo, refresh: bool },
 }
 
 #[derive(Debug)]
 enum Completion {
     Checked(Result<Option<ReleaseInfo>, CheckError>),
-    Installed(ReleaseInfo, Result<PathBuf, String>),
+    Staged(ReleaseInfo, Result<Option<PathBuf>, String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,7 +126,7 @@ pub struct Worker {
     state: State,
     requests: mpsc::Sender<Request>,
     completions: mpsc::Receiver<Completion>,
-    check_manual: bool,
+    pending_check: Option<bool>,
 }
 
 impl Worker {
@@ -129,13 +134,17 @@ impl Worker {
         let (requests, incoming) = mpsc::channel::<Request>();
         let (outgoing, completions) = mpsc::channel::<Completion>();
         thread::spawn(move || {
-            cleanup_current_exe_artifacts();
             for request in incoming {
                 let completion = match request {
+                    Request::Cleanup => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            cleanup_stale_files(&exe);
+                        }
+                        continue;
+                    }
                     Request::Check => Completion::Checked(check_latest_release()),
-                    Request::Install(info) => {
-                        let result = download_and_replace(&info);
-                        Completion::Installed(info, result)
+                    Request::Install { release, refresh } => {
+                        prepare_install(release, refresh, check_latest_release)
                     }
                 };
                 if outgoing.send(completion).is_err() {
@@ -148,7 +157,7 @@ impl Worker {
             state: State::Idle,
             requests,
             completions,
-            check_manual: false,
+            pending_check: None,
         }
     }
 
@@ -156,33 +165,46 @@ impl Worker {
         &self.state
     }
 
+    pub fn cleanup_after_startup(&self) {
+        let _ = self.requests.send(Request::Cleanup);
+    }
+
     pub fn check(&mut self, manual: bool) {
-        match &self.state {
-            State::Updating(_) | State::ReadyToRestart(_) => return,
-            State::Checking { .. } => {
-                if manual {
-                    self.check_manual = true;
-                    self.state = State::Checking { manual: true };
-                }
-                return;
-            }
-            // Don't discard a known available update on background periodic checks.
-            State::Available(_) if !manual => return,
-            _ => (),
+        if matches!(self.state, State::Updating(_) | State::ReadyToRestart(_)) {
+            return;
         }
-        self.check_manual = manual;
-        self.state = State::Checking { manual };
-        let _ = self.requests.send(Request::Check);
+        if manual || !matches!(self.state, State::Available(_)) {
+            self.state = State::Checking {
+                manual: manual || self.pending_check == Some(true),
+            };
+        }
+        if let Some(pending_manual) = &mut self.pending_check {
+            *pending_manual |= manual;
+        } else {
+            self.pending_check = Some(manual);
+            let _ = self.requests.send(Request::Check);
+        }
     }
 
     pub fn install(&mut self) {
-        let info = match &self.state {
-            State::Available(info) | State::UpdateFailed(info, _) => info.clone(),
+        let (release, refresh) = match &self.state {
+            State::Available(info) => (info.clone(), false),
+            State::UpdateFailed(info, _) => (info.clone(), true),
             _ => return,
         };
-        let version = info.version;
-        self.state = State::Updating(version);
-        let _ = self.requests.send(Request::Install(info));
+        self.state = State::Updating(release.version);
+        let _ = self.requests.send(Request::Install { release, refresh });
+    }
+
+    pub fn apply_staged_update(&mut self, new_path: &Path) -> Result<PathBuf, String> {
+        let result = current_executable().and_then(|exe_path| {
+            replace_executable(&exe_path, new_path, |from, to| fs::rename(from, to))?;
+            Ok(exe_path)
+        });
+        if let (Err(err), State::ReadyToRestart(release)) = (&result, &self.state) {
+            self.state = State::UpdateFailed(release.clone(), err.clone());
+        }
+        result
     }
 
     pub fn poll(&mut self) -> PollOutcome {
@@ -190,31 +212,33 @@ impl Worker {
         while let Ok(completion) = self.completions.try_recv() {
             match completion {
                 Completion::Checked(result) => {
-                    let manual = self.check_manual;
-                    self.check_manual = false;
-                    match result {
-                        Ok(Some(release)) => self.state = State::Available(release),
-                        Ok(None) => self.state = State::UpToDate { manual },
-                        Err(CheckError::NoRelease) => {
-                            self.state = if manual {
-                                State::NoRelease
-                            } else {
-                                State::Idle
-                            };
+                    let manual = self.pending_check.take() == Some(true);
+                    if matches!(self.state, State::Updating(_) | State::ReadyToRestart(_)) {
+                        continue;
+                    }
+                    let state = match result {
+                        Ok(Some(release)) => State::Available(release),
+                        Ok(None) => State::UpToDate { manual },
+                        Err(CheckError::NoRelease) if manual => State::NoRelease,
+                        Err(CheckError::Failed(msg)) if manual => State::CheckFailed(msg),
+                        Err(CheckError::Failed(_)) if matches!(self.state, State::Available(_)) => {
+                            continue;
                         }
-                        Err(CheckError::Failed(msg)) => {
-                            self.state = if manual {
-                                State::CheckFailed(msg)
-                            } else {
-                                State::Idle
-                            };
-                        }
+                        Err(_) => State::Idle,
+                    };
+                    if self.state != state {
+                        self.state = state;
+                        outcome = PollOutcome::Changed;
                     }
                 }
-                Completion::Installed(info, result) => match result {
-                    Ok(exe_path) => {
-                        self.state = State::ReadyToRestart(exe_path.clone());
-                        outcome = PollOutcome::Restart(exe_path);
+                Completion::Staged(info, result) => match result {
+                    Ok(Some(new_path)) => {
+                        self.state = State::ReadyToRestart(info);
+                        outcome = PollOutcome::Restart(new_path);
+                    }
+                    Ok(None) => {
+                        self.state = State::UpToDate { manual: true };
+                        outcome = PollOutcome::Changed;
                     }
                     Err(err) => {
                         self.state = State::UpdateFailed(info, err.clone());
@@ -227,10 +251,8 @@ impl Worker {
     }
 }
 
-fn cleanup_current_exe_artifacts() {
-    if let Ok(exe) = std::env::current_exe() {
-        cleanup_stale_files(&exe);
-    }
+fn current_executable() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|err| format!("无法获取当前程序路径：{err}"))
 }
 
 fn sibling_artifact_path(exe_path: &Path, suffix: &str) -> PathBuf {
@@ -242,7 +264,7 @@ fn sibling_artifact_path(exe_path: &Path, suffix: &str) -> PathBuf {
     exe_path.with_file_name(name)
 }
 
-pub fn cleanup_stale_files(exe_path: &Path) {
+fn cleanup_stale_files(exe_path: &Path) {
     let new_path = sibling_artifact_path(exe_path, ".new");
     let _ = fs::remove_file(&new_path);
 
@@ -271,12 +293,7 @@ fn check_latest_release() -> Result<Option<ReleaseInfo>, CheckError> {
         200 => {
             let text = String::from_utf8(resp.body)
                 .map_err(|_| CheckError::Failed("版本信息编码无效".into()))?;
-            let release = parse_latest_release(&text).map_err(CheckError::Failed)?;
-            if release.version > Version::current() {
-                Ok(Some(release))
-            } else {
-                Ok(None)
-            }
+            parse_latest_release(&text, Version::current()).map_err(CheckError::Failed)
         }
         404 => Err(CheckError::NoRelease),
         403 | 429 => Err(CheckError::Failed("GitHub 请求频率受限，请稍后再试".into())),
@@ -284,79 +301,109 @@ fn check_latest_release() -> Result<Option<ReleaseInfo>, CheckError> {
     }
 }
 
-fn download_and_replace(info: &ReleaseInfo) -> Result<PathBuf, String> {
-    let expected_sha = match (&info.sha256, &info.checksum_url) {
-        (Some(hash), _) => Some(hash.clone()),
-        (None, Some(url)) => {
-            let resp = http_get(url, &[], MAX_CHECKSUM_BYTES, 15_000)?;
-            if resp.status != 200 {
-                return Err(format!("下载校验文件失败（HTTP {}）", resp.status));
+fn prepare_install(
+    mut release: ReleaseInfo,
+    refresh: bool,
+    check: impl FnOnce() -> Result<Option<ReleaseInfo>, CheckError>,
+) -> Completion {
+    if refresh {
+        match check() {
+            Ok(Some(latest)) => release = latest,
+            Ok(None) => return Completion::Staged(release, Ok(None)),
+            Err(CheckError::NoRelease) => {
+                return Completion::Staged(release, Err("暂无发布".into()));
             }
-            let text = String::from_utf8(resp.body)
-                .map_err(|_| "校验文件格式无效".to_owned())?;
-            Some(
-                parse_sha256_text(&text)
-                    .ok_or_else(|| "无法解析更新包的 SHA-256 校验值".to_owned())?,
-            )
+            Err(CheckError::Failed(err)) => return Completion::Staged(release, Err(err)),
         }
-        (None, None) => None,
-    };
+    }
+    let result = download_and_stage(&release).map(Some);
+    Completion::Staged(release, result)
+}
 
+fn release_sha256(info: &ReleaseInfo) -> Result<String, String> {
+    if let Some(hash) = info.sha256.as_deref().and_then(normalize_sha256) {
+        return Ok(hash);
+    }
+    let url = info.checksum_url.as_deref().ok_or(MISSING_SHA256)?;
+    let resp = http_get(url, &[], MAX_CHECKSUM_BYTES, 15_000)?;
+    if resp.status != 200 {
+        return Err(format!("下载校验文件失败（HTTP {}）", resp.status));
+    }
+    let text = String::from_utf8(resp.body).map_err(|_| "校验文件格式无效".to_owned())?;
+    parse_sha256_text(&text).ok_or_else(|| MISSING_SHA256.to_owned())
+}
+
+fn download_and_stage(info: &ReleaseInfo) -> Result<PathBuf, String> {
+    let expected_sha = release_sha256(info)?;
     let resp = http_get(&info.download_url, &[], MAX_BINARY_BYTES, 60_000)?;
     if resp.status != 200 {
         return Err(format!("下载更新包失败（HTTP {}）", resp.status));
     }
-    validate_pe_binary(&resp.body, expected_sha.as_deref())?;
-
-    let exe_path = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    stage_and_swap_executable(&exe_path, &resp.body)?;
-    Ok(exe_path)
+    validate_pe_binary(&resp.body, &expected_sha)?;
+    stage_executable(&current_executable()?, &resp.body)
 }
 
-fn validate_pe_binary(bytes: &[u8], expected_sha256: Option<&str>) -> Result<(), String> {
+fn validate_pe_binary(bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
     if bytes.len() < MIN_BINARY_BYTES || !bytes.starts_with(b"MZ") {
-        return Err("下载的更新文件不完整或格式无效".into());
+        return Err(INVALID_PE64.into());
     }
-    if let Some(expected) = expected_sha256 {
-        let actual = sha256_hex(bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err("更新文件校验不通过，已中止安装".into());
-        }
+    let pe_offset = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let pe = bytes.get(pe_offset..).ok_or(INVALID_PE64)?;
+    if pe_offset < 0x40
+        || pe.len() < 24
+        || !pe.starts_with(b"PE\0\0")
+        || u16::from_le_bytes([pe[4], pe[5]]) != 0x8664
+    {
+        return Err(INVALID_PE64.into());
+    }
+    let optional_size = u16::from_le_bytes([pe[20], pe[21]]) as usize;
+    if optional_size < 112
+        || pe.len() < 24 + optional_size
+        || u16::from_le_bytes([pe[24], pe[25]]) != 0x20b
+    {
+        return Err(INVALID_PE64.into());
+    }
+    if !sha256_hex(bytes).eq_ignore_ascii_case(expected_sha256) {
+        return Err("更新文件校验不通过，已中止安装".into());
     }
     Ok(())
 }
 
-fn stage_and_swap_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<(), String> {
+fn stage_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<PathBuf, String> {
     let new_path = sibling_artifact_path(exe_path, ".new");
+    let mut file = File::create(&new_path)
+        .map_err(|e| format!("无法写入更新临时文件（{}）：{e}", new_path.display()))?;
+    let saved = file.write_all(new_bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = saved {
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("保存更新临时文件失败：{err}"));
+    }
+    Ok(new_path)
+}
+
+fn replace_executable(
+    exe_path: &Path,
+    new_path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
     let old_path = sibling_artifact_path(exe_path, ".old");
-
-    {
-        let mut file = File::create(&new_path)
-            .map_err(|e| format!("无法写入更新临时文件（{}）：{e}", new_path.display()))?;
-        file.write_all(new_bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&new_path);
-                format!("保存更新临时文件失败：{e}")
-            })?;
-    }
-
-    if let Err(err) = fs::remove_file(&old_path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("无法清理旧版残留文件：{err}"));
-    }
-
-    if let Err(err) = fs::rename(exe_path, &old_path) {
-        let _ = fs::remove_file(&new_path);
+    // Replace any stale backup in the rename; if the source is missing, keep the backup.
+    if let Err(err) = rename(exe_path, &old_path) {
+        let _ = fs::remove_file(new_path);
         return Err(format!("无法替换当前程序文件：{err}"));
     }
 
-    if let Err(err) = fs::rename(&new_path, exe_path) {
-        let _ = fs::rename(&old_path, exe_path);
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("写入新版程序失败，已自动恢复原版本：{err}"));
+    if let Err(err) = rename(new_path, exe_path) {
+        let rollback = rename(&old_path, exe_path);
+        let _ = fs::remove_file(new_path);
+        return Err(match rollback {
+            Ok(()) => format!("替换程序文件失败，已恢复原版本：{err}"),
+            Err(rollback_err) => format!(
+                "替换程序文件失败（{err}），且自动恢复失败（{rollback_err}）。原程序备份在：{}",
+                old_path.display()
+            ),
+        });
     }
 
     Ok(())
@@ -371,6 +418,11 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
+enum HttpResult {
+    Response(HttpResponse),
+    Redirect(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct HttpsUrl {
     host: String,
@@ -379,17 +431,18 @@ struct HttpsUrl {
 }
 
 fn parse_https_url(raw: &str) -> Result<HttpsUrl, String> {
-    let rest = raw
-        .trim()
-        .strip_prefix("https://")
-        .ok_or_else(|| "仅支持 HTTPS 更新地址".to_owned())?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() || authority.contains('@') {
+    let raw = raw.trim().split('#').next().unwrap_or_default();
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\\'))
+    {
         return Err("更新地址格式无效".into());
     }
+    let (_, rest) = raw
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .ok_or_else(|| "仅支持 HTTPS 更新地址".to_owned())?;
+    let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => {
             let port = p
@@ -399,22 +452,95 @@ fn parse_https_url(raw: &str) -> Result<HttpsUrl, String> {
         }
         None => (authority, 443),
     };
-    if !is_allowed_github_host(host) {
-        return Err(format!("拒绝访问不受信任的更新域名：{host}"));
+    if !host.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err("更新地址格式无效".into());
     }
     Ok(HttpsUrl {
-        host: host.to_owned(),
+        host: host.to_ascii_lowercase(),
         port,
-        path_and_query: path_and_query.to_owned(),
+        path_and_query: if target.starts_with('/') {
+            target.to_owned()
+        } else {
+            format!("/{target}")
+        },
     })
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
     host == "github.com"
-        || host == "api.github.com"
         || host.ends_with(".github.com")
         || host.ends_with(".githubusercontent.com")
+}
+
+fn trusted_update_url(raw: &str) -> Result<HttpsUrl, String> {
+    let url = parse_https_url(raw)?;
+    if !is_allowed_github_host(&url.host) {
+        return Err(format!("拒绝访问不受信任的更新域名：{}", url.host));
+    }
+    Ok(url)
+}
+
+fn resolve_redirect(base: &HttpsUrl, location: &str) -> Result<HttpsUrl, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("更新跳转地址为空".into());
+    }
+    let location = location.split('#').next().unwrap_or_default();
+    let raw = if location.starts_with("//") {
+        format!("https:{location}")
+    } else if location
+        .split(['/', '?'])
+        .next()
+        .is_some_and(|part| part.contains(':'))
+    {
+        location.to_owned()
+    } else {
+        let (base_path, _) = split_query(&base.path_and_query);
+        let target = if location.is_empty() {
+            base.path_and_query.clone()
+        } else if location.starts_with('/') {
+            location.to_owned()
+        } else if location.starts_with('?') {
+            format!("{base_path}{location}")
+        } else {
+            let dir = base_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            format!("{dir}/{location}")
+        };
+        format!("https://{}:{}{target}", base.host, base.port)
+    };
+    let mut next = parse_https_url(&raw)?;
+    if !is_allowed_github_host(&next.host) {
+        let host = &next.host;
+        return Err(format!("更新跳转至不受信任的域名：{host}"));
+    }
+
+    let (path, query) = split_query(&next.path_and_query);
+    let mut segments = Vec::new();
+    for part in path[1..].split('/') {
+        match part {
+            "." => (),
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(part),
+        }
+    }
+    let mut path_and_query = format!("/{}", segments.join("/"));
+    if (path.ends_with("/.") || path.ends_with("/..")) && !segments.is_empty() {
+        path_and_query.push('/');
+    }
+    path_and_query.push_str(query);
+    next.path_and_query = path_and_query;
+    Ok(next)
+}
+
+fn split_query(target: &str) -> (&str, &str) {
+    target.split_at(target.find('?').unwrap_or(target.len()))
 }
 
 struct WinHttpHandle(*mut core::ffi::c_void);
@@ -449,13 +575,9 @@ fn http_get(
     max_bytes: usize,
     receive_timeout_ms: i32,
 ) -> Result<HttpResponse, String> {
-    let parsed = parse_https_url(url)?;
+    let parsed = trusted_update_url(url)?;
     let agent = wide(format!("LullNudge/{CURRENT_VERSION}"));
-    let host_w = wide(&parsed.host);
-    let path_w = wide(&parsed.path_and_query);
-    let verb_w = wide("GET");
-
-    unsafe {
+    let session = unsafe {
         let mut raw_session = WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -473,8 +595,59 @@ fn http_get(
             );
         }
         let session = WinHttpHandle::new(raw_session, "初始化网络会话")?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, receive_timeout_ms);
+        if WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, receive_timeout_ms) == 0 {
+            return Err(format!("设置网络超时失败：{}", io::Error::last_os_error()));
+        }
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err(format!("禁止自动跳转失败：{}", io::Error::last_os_error()));
+        }
+        session
+    };
 
+    follow_redirects(parsed, extra_headers, |url, headers| {
+        http_get_once(&session, url, headers, max_bytes)
+    })
+}
+
+fn follow_redirects(
+    mut parsed: HttpsUrl,
+    mut headers: &[&str],
+    mut get: impl FnMut(&HttpsUrl, &[&str]) -> Result<HttpResult, String>,
+) -> Result<HttpResponse, String> {
+    for redirects in 0..=MAX_REDIRECTS {
+        match get(&parsed, headers)? {
+            HttpResult::Response(response) => return Ok(response),
+            HttpResult::Redirect(location) if redirects < MAX_REDIRECTS => {
+                let next = resolve_redirect(&parsed, &location)?;
+                if next.host != parsed.host || next.port != parsed.port {
+                    headers = &[];
+                }
+                parsed = next;
+            }
+            HttpResult::Redirect(_) => break,
+        }
+    }
+    Err("更新跳转次数过多，已取消下载".into())
+}
+
+fn http_get_once(
+    session: &WinHttpHandle,
+    parsed: &HttpsUrl,
+    extra_headers: &[&str],
+    max_bytes: usize,
+) -> Result<HttpResult, String> {
+    let host_w = wide(&parsed.host);
+    let path_w = wide(&parsed.path_and_query);
+    let verb_w = wide("GET");
+
+    unsafe {
         let connect = WinHttpHandle::new(
             WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0),
             "连接 GitHub",
@@ -491,14 +664,6 @@ fn http_get(
             ),
             "创建网络请求",
         )?;
-
-        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        WinHttpSetOption(
-            request.0,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&redirect_policy as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
 
         for header in extra_headers {
             let header_w = wide(header);
@@ -546,6 +711,10 @@ fn http_get(
             ));
         }
 
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return redirect_location(&request).map(HttpResult::Redirect);
+        }
+
         let mut body = Vec::new();
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -571,7 +740,38 @@ fn http_get(
             body.extend_from_slice(&buf[..read as usize]);
         }
 
-        Ok(HttpResponse { status, body })
+        Ok(HttpResult::Response(HttpResponse { status, body }))
+    }
+}
+
+fn redirect_location(request: &WinHttpHandle) -> Result<String, String> {
+    let mut len = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            null(),
+            null_mut(),
+            &mut len,
+            null_mut(),
+        );
+        let mut buf = vec![0u16; len as usize / 2];
+        if len == 0
+            || WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_LOCATION,
+                null(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                null_mut(),
+            ) == 0
+        {
+            return Err(format!(
+                "读取更新跳转地址失败：{}",
+                io::Error::last_os_error()
+            ));
+        }
+        String::from_utf16(&buf[..len as usize / 2]).map_err(|_| "更新跳转地址格式无效".into())
     }
 }
 
@@ -579,7 +779,7 @@ fn http_get(
 // Release JSON parsing
 // ---------------------------------------------------------------------------
 
-fn parse_latest_release(text: &str) -> Result<ReleaseInfo, String> {
+fn parse_latest_release(text: &str, current: Version) -> Result<Option<ReleaseInfo>, String> {
     let root = parse_json(text)?;
     let obj = root
         .as_object()
@@ -588,8 +788,10 @@ fn parse_latest_release(text: &str) -> Result<ReleaseInfo, String> {
         .get("tag_name")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| "发布信息中缺少 tag_name".to_owned())?;
-    let version =
-        Version::parse(tag).ok_or_else(|| format!("无法识别版本号标签：{tag}"))?;
+    let version = Version::parse(tag).ok_or_else(|| format!("无法识别版本号标签：{tag}"))?;
+    if version <= current {
+        return Ok(None);
+    }
 
     let assets = obj
         .get("assets")
@@ -614,13 +816,19 @@ fn parse_latest_release(text: &str) -> Result<ReleaseInfo, String> {
             continue;
         };
         if name.eq_ignore_ascii_case(ASSET_NAME) {
-            parse_https_url(url)?;
+            trusted_update_url(url)?;
             download_url = Some(url.to_owned());
-            if let Some(digest) = asset_obj.get("digest").and_then(JsonValue::as_str) {
-                sha256 = parse_sha256_text(digest);
-            }
+            sha256 = asset_obj
+                .get("digest")
+                .and_then(JsonValue::as_str)
+                .and_then(|digest| {
+                    digest
+                        .strip_prefix("sha256:")
+                        .or_else(|| digest.strip_prefix("SHA256:"))
+                })
+                .and_then(normalize_sha256);
         } else if name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME) {
-            parse_https_url(url)?;
+            trusted_update_url(url)?;
             checksum_url = Some(url.to_owned());
         }
     }
@@ -628,12 +836,12 @@ fn parse_latest_release(text: &str) -> Result<ReleaseInfo, String> {
     let download_url =
         download_url.ok_or_else(|| format!("版本 v{version} 尚未上传 {ASSET_NAME}"))?;
 
-    Ok(ReleaseInfo {
+    Ok(Some(ReleaseInfo {
         version,
         download_url,
         sha256,
         checksum_url,
-    })
+    }))
 }
 
 fn parse_sha256_text(raw: &str) -> Option<String> {
@@ -642,12 +850,12 @@ fn parse_sha256_text(raw: &str) -> Option<String> {
         .strip_prefix("sha256:")
         .or_else(|| trimmed.strip_prefix("SHA256:"))
         .unwrap_or(trimmed);
-    let token = candidate.split_whitespace().next()?;
-    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(token.to_ascii_lowercase())
-    } else {
-        None
-    }
+    normalize_sha256(candidate.split_whitespace().next()?)
+}
+
+fn normalize_sha256(hash: &str) -> Option<String> {
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
 }
 
 // Minimal spec-compliant JSON parser for GitHub Releases API responses.
@@ -1002,6 +1210,70 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn release(version: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version: Version::parse(version).unwrap(),
+            download_url: format!(
+                "https://github.com/selaky/LullNudge/releases/download/v{version}/LullNudge.exe"
+            ),
+            sha256: None,
+            checksum_url: None,
+        }
+    }
+
+    fn worker_channels() -> (Worker, mpsc::Receiver<Request>, mpsc::Sender<Completion>) {
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, completions) = mpsc::channel();
+        (
+            Worker {
+                state: State::Idle,
+                requests,
+                completions,
+                pending_check: None,
+            },
+            incoming,
+            outgoing,
+        )
+    }
+
+    fn pe64() -> Vec<u8> {
+        let mut payload = vec![0u8; MIN_BINARY_BYTES];
+        payload[..2].copy_from_slice(b"MZ");
+        payload[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        payload[0x80..0x84].copy_from_slice(b"PE\0\0");
+        payload[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        payload[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        payload[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        payload
+    }
+
+    struct TempExe(PathBuf);
+
+    impl TempExe {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lullnudge-updater-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let exe = Self(dir.join("LullNudge.exe"));
+            fs::write(&exe.0, b"OLD_BINARY").unwrap();
+            exe
+        }
+    }
+
+    impl Drop for TempExe {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(sibling_artifact_path(&self.0, ".new"));
+            let _ = fs::remove_file(sibling_artifact_path(&self.0, ".old"));
+            let _ = fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
 
     #[test]
     fn version_parsing_and_ordering() {
@@ -1062,7 +1334,9 @@ mod tests {
                 }
             ]
         }"#;
-        let info = parse_latest_release(json).unwrap();
+        let info = parse_latest_release(json, Version::parse("1.2.2").unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(info.version, Version::parse("1.2.3").unwrap());
         assert_eq!(
             info.download_url,
@@ -1081,55 +1355,192 @@ mod tests {
     }
 
     #[test]
-    fn rejects_untrusted_or_non_https_download_urls() {
-        assert!(parse_https_url("http://github.com/selaky/LullNudge").is_err());
-        assert!(parse_https_url("https://evil.example.com/LullNudge.exe").is_err());
-        assert!(parse_https_url("https://objects.githubusercontent.com/file").is_ok());
-        assert!(parse_https_url("https://api.github.com/repos/selaky/LullNudge/releases/latest").is_ok());
-    }
-
-    #[test]
-    fn stage_and_swap_replaces_binary_and_cleanup_removes_old() {
-        let dir = std::env::temp_dir().join(format!(
-            "lullnudge-updater-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("LullNudge.exe");
-        fs::write(&exe, b"OLD_BINARY").unwrap();
-
-        let mut payload = vec![0u8; MIN_BINARY_BYTES];
-        payload[0] = b'M';
-        payload[1] = b'Z';
-        payload[2] = 42;
-        let hash = sha256_hex(&payload);
-        validate_pe_binary(&payload, Some(&hash)).unwrap();
-        assert!(validate_pe_binary(&payload, Some(&"0".repeat(64))).is_err());
-
-        stage_and_swap_executable(&exe, &payload).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), payload);
+    fn current_release_does_not_need_download_assets() {
+        let json = r#"{"tag_name": "v1.2.3", "assets": []}"#;
         assert_eq!(
-            fs::read(sibling_artifact_path(&exe, ".old")).unwrap(),
-            b"OLD_BINARY"
+            parse_latest_release(json, Version::parse("1.2.3").unwrap()),
+            Ok(None)
         );
-        assert!(!sibling_artifact_path(&exe, ".new").exists());
-
-        cleanup_stale_files(&exe);
-        assert!(!sibling_artifact_path(&exe, ".old").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn worker_coalesces_checks_upgrades_manual_flag_and_retries_failed_install() {
-        let (requests, incoming) = mpsc::channel();
-        let (outgoing, completions) = mpsc::channel();
-        let mut worker = Worker {
-            state: State::Idle,
-            requests,
-            completions,
-            check_manual: false,
-        };
+    fn rejects_missing_or_invalid_sha256_before_download() {
+        let mut info = release("9.1.0");
+        info.download_url = "https://untrusted.example/LullNudge.exe".into();
+        assert_eq!(download_and_stage(&info).unwrap_err(), MISSING_SHA256);
+        info.sha256 = Some("not a checksum".into());
+        assert_eq!(download_and_stage(&info).unwrap_err(), MISSING_SHA256);
+    }
+
+    #[test]
+    fn validates_pe64_with_sha256_and_rejects_a_mismatch() {
+        let payload = pe64();
+        validate_pe_binary(&payload, &sha256_hex(&payload)).unwrap();
+        assert_eq!(
+            validate_pe_binary(&payload, &"0".repeat(64)).unwrap_err(),
+            "更新文件校验不通过，已中止安装"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_pe64_headers() {
+        let valid = pe64();
+        for (offset, replacement) in [
+            (0, &b"XX"[..]),
+            (0x3c, &u32::MAX.to_le_bytes()),
+            (0x80, b"PX"),
+            (0x84, &0x14cu16.to_le_bytes()),
+            (0x94, &0u16.to_le_bytes()),
+            (0x98, &0x10bu16.to_le_bytes()),
+        ] {
+            let mut payload = valid.clone();
+            payload[offset..offset + replacement.len()].copy_from_slice(replacement);
+            assert_eq!(
+                validate_pe_binary(&payload, "").unwrap_err(),
+                INVALID_PE64,
+                "offset {offset:#x}"
+            );
+        }
+        assert_eq!(validate_pe_binary(b"MZ", "").unwrap_err(), INVALID_PE64);
+    }
+
+    #[test]
+    fn redirects_resolve_relative_references_and_reject_untrusted_destinations() {
+        let base =
+            trusted_update_url("https://api.github.com:444/repos/releases/latest?old=1").unwrap();
+        for (location, expected) in [
+            (
+                "../assets/./LullNudge.exe?sig=abc#fragment",
+                "/repos/assets/LullNudge.exe?sig=abc",
+            ),
+            ("/assets/file", "/assets/file"),
+            ("?next=1", "/repos/releases/latest?next=1"),
+            ("#fragment", "/repos/releases/latest?old=1"),
+        ] {
+            let next = resolve_redirect(&base, location).unwrap();
+            assert_eq!(
+                (next.host.as_str(), next.port, next.path_and_query.as_str()),
+                (base.host.as_str(), 444, expected)
+            );
+        }
+        let next =
+            resolve_redirect(&base, "//RELEASE-ASSETS.GITHUBUSERCONTENT.COM?sig=abc").unwrap();
+        assert_eq!(next.host, "release-assets.githubusercontent.com");
+        assert_eq!(next.path_and_query, "/?sig=abc");
+        for host in [
+            "example.com",
+            "github.com.example.com",
+            "fakegithubusercontent.com",
+        ] {
+            assert_eq!(
+                resolve_redirect(&base, &format!("https://{host}/file")).unwrap_err(),
+                format!("更新跳转至不受信任的域名：{host}")
+            );
+        }
+        for invalid in [
+            "http://github.com/file",
+            "//github.com@example.com/file",
+            "https://example.com\\@github.com/file",
+        ] {
+            assert!(resolve_redirect(&base, invalid).is_err());
+        }
+        assert!(trusted_update_url("https://example.com/LullNudge.exe").is_err());
+    }
+
+    #[test]
+    fn redirect_chain_stops_at_limit_and_drops_api_headers_on_host_change() {
+        let base = trusted_update_url(LATEST_RELEASE_URL).unwrap();
+        let headers = ["X-GitHub-Api-Version: 2022-11-28"];
+        let mut requests = 0;
+        let result = follow_redirects(base, &headers, |url, actual| {
+            requests += 1;
+            let location = match requests {
+                1 => {
+                    assert_eq!(actual, headers);
+                    "./next"
+                }
+                2 => {
+                    assert_eq!(actual, headers);
+                    "https://objects.githubusercontent.com/file"
+                }
+                3 => {
+                    assert!(actual.is_empty());
+                    assert_eq!(url.host, "objects.githubusercontent.com");
+                    LATEST_RELEASE_URL
+                }
+                _ => {
+                    assert!(actual.is_empty());
+                    "?again"
+                }
+            };
+            Ok(HttpResult::Redirect(location.to_owned()))
+        });
+        assert_eq!(requests, MAX_REDIRECTS + 1);
+        assert_eq!(result.err().unwrap(), "更新跳转次数过多，已取消下载");
+    }
+
+    #[test]
+    fn staging_preserves_original_until_swap_and_cleanup_removes_backup() {
+        let temp = TempExe::new();
+        let exe = &temp.0;
+        let old = sibling_artifact_path(exe, ".old");
+        fs::write(&old, b"STALE_BACKUP").unwrap();
+        let new = stage_executable(exe, b"NEW_BINARY").unwrap();
+        assert_eq!(new, sibling_artifact_path(exe, ".new"));
+        assert_eq!(fs::read(&new).unwrap(), b"NEW_BINARY");
+        assert_eq!(fs::read(exe).unwrap(), b"OLD_BINARY");
+        assert_eq!(fs::read(&old).unwrap(), b"STALE_BACKUP");
+        replace_executable(exe, &new, |from, to| fs::rename(from, to)).unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"NEW_BINARY");
+        assert_eq!(fs::read(&old).unwrap(), b"OLD_BINARY");
+        assert!(!new.exists());
+        cleanup_stale_files(exe);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn failed_swap_restores_original() {
+        let temp = TempExe::new();
+        let exe = &temp.0;
+        let new = sibling_artifact_path(exe, ".new");
+        let err = replace_executable(exe, &new, |from, to| fs::rename(from, to)).unwrap_err();
+        assert!(err.starts_with("替换程序文件失败，已恢复原版本："), "{err}");
+        assert_eq!(fs::read(exe).unwrap(), b"OLD_BINARY");
+        assert!(!sibling_artifact_path(exe, ".old").exists());
+    }
+
+    #[test]
+    fn failed_rollback_reports_both_errors_and_preserves_backup_on_retry() {
+        let temp = TempExe::new();
+        let exe = &temp.0;
+        let old = sibling_artifact_path(exe, ".old");
+        let new = stage_executable(exe, b"NEW_BINARY").unwrap();
+        let err = replace_executable(exe, &new, |from, to| {
+            if from == new {
+                Err(io::Error::other("swap failed"))
+            } else if from == old {
+                Err(io::Error::other("rollback failed"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "替换程序文件失败（swap failed），且自动恢复失败（rollback failed）。原程序备份在：{}",
+                old.display()
+            )
+        );
+        assert_eq!(fs::read(&old).unwrap(), b"OLD_BINARY");
+        let new = stage_executable(exe, b"NEW_RETRY").unwrap();
+        assert!(replace_executable(exe, &new, |from, to| fs::rename(from, to)).is_err());
+        assert_eq!(fs::read(old).unwrap(), b"OLD_BINARY");
+    }
+
+    #[test]
+    fn worker_coalesces_checks_and_upgrades_manual_flag() {
+        let (mut worker, incoming, outgoing) = worker_channels();
 
         // Background check starts, then manual check upgrades it without sending a second request.
         worker.check(false);
@@ -1143,7 +1554,7 @@ mod tests {
         outgoing
             .send(Completion::Checked(Err(CheckError::NoRelease)))
             .unwrap();
-        assert_eq!(worker.poll(), PollOutcome::None);
+        assert_eq!(worker.poll(), PollOutcome::Changed);
         assert_eq!(worker.state(), &State::NoRelease);
 
         // Background check receiving NoRelease stays quietly Idle.
@@ -1152,46 +1563,99 @@ mod tests {
         outgoing
             .send(Completion::Checked(Err(CheckError::NoRelease)))
             .unwrap();
-        assert_eq!(worker.poll(), PollOutcome::None);
+        assert_eq!(worker.poll(), PollOutcome::Changed);
         assert_eq!(worker.state(), &State::Idle);
+    }
 
-        // Discovering a release transitions to Available; background check does not clobber it.
-        let release = ReleaseInfo {
-            version: Version::parse("1.0.1").unwrap(),
-            download_url: "https://github.com/selaky/LullNudge/releases/download/v1.0.1/LullNudge.exe".into(),
-            sha256: None,
-            checksum_url: None,
-        };
+    #[test]
+    fn available_silently_refreshes_assets_and_version_preserves_on_network_failure_and_clears_if_current()
+     {
+        let (mut worker, incoming, outgoing) = worker_channels();
+        let first = release("9.1.0");
+        let mut new_asset = first.clone();
+        new_asset.download_url.push_str("?asset=2");
+        let newer = release("9.1.1");
+        let expected = State::Available(newer.clone());
+        worker.state = State::Available(first.clone());
+        for (before, after) in [(first, new_asset.clone()), (new_asset, newer)] {
+            worker.check(false);
+            worker.check(false);
+            assert_eq!(worker.state(), &State::Available(before));
+            assert!(matches!(incoming.try_recv().unwrap(), Request::Check));
+            assert!(incoming.try_recv().is_err());
+            outgoing
+                .send(Completion::Checked(Ok(Some(after.clone()))))
+                .unwrap();
+            assert_eq!(worker.poll(), PollOutcome::Changed);
+            assert_eq!(worker.state(), &State::Available(after));
+        }
         worker.check(false);
         let _ = incoming.try_recv().unwrap();
         outgoing
-            .send(Completion::Checked(Ok(Some(release.clone()))))
+            .send(Completion::Checked(Err(CheckError::Failed(
+                "网络中断".into(),
+            ))))
             .unwrap();
         assert_eq!(worker.poll(), PollOutcome::None);
-        assert_eq!(worker.state(), &State::Available(release.clone()));
+        assert_eq!(worker.state(), &expected);
         worker.check(false);
-        assert!(incoming.try_recv().is_err());
+        let _ = incoming.try_recv().unwrap();
+        outgoing.send(Completion::Checked(Ok(None))).unwrap();
+        assert_eq!(worker.poll(), PollOutcome::Changed);
+        assert_eq!(worker.state(), &State::UpToDate { manual: false });
+    }
 
-        // Install failure preserves ReleaseInfo so user can click again to retry.
+    #[test]
+    fn pending_refresh_does_not_overwrite_install_and_retry_uses_latest_release() {
+        let (mut worker, incoming, outgoing) = worker_channels();
+        let original = release("9.1.0");
+        let latest = release("9.1.1");
+        worker.state = State::Available(original.clone());
+        worker.check(false);
+        assert!(matches!(incoming.try_recv().unwrap(), Request::Check));
         worker.install();
-        assert!(matches!(incoming.try_recv().unwrap(), Request::Install(_)));
+        assert!(matches!(
+            incoming.try_recv().unwrap(),
+            Request::Install { refresh: false, .. }
+        ));
         outgoing
-            .send(Completion::Installed(release.clone(), Err("网络中断".into())))
+            .send(Completion::Checked(Ok(Some(latest.clone()))))
+            .unwrap();
+        assert_eq!(worker.poll(), PollOutcome::None);
+        assert_eq!(worker.state(), &State::Updating(original.version));
+        outgoing
+            .send(Completion::Staged(original.clone(), Err("网络中断".into())))
             .unwrap();
         assert_eq!(worker.poll(), PollOutcome::Error("网络中断".into()));
         assert_eq!(
             worker.state(),
-            &State::UpdateFailed(release.clone(), "网络中断".into())
+            &State::UpdateFailed(original, "网络中断".into())
         );
 
-        // Retry succeeds and requests restart.
         worker.install();
-        assert!(matches!(incoming.try_recv().unwrap(), Request::Install(_)));
-        let target = PathBuf::from(r"C:\Apps\LullNudge.exe");
+        let Request::Install {
+            release,
+            refresh: true,
+        } = incoming.try_recv().unwrap()
+        else {
+            panic!("retry didn't request a metadata refresh");
+        };
+        let checked = prepare_install(release, true, || Ok(Some(latest.clone())));
+        outgoing.send(checked).unwrap();
+        assert_eq!(worker.poll(), PollOutcome::Error(MISSING_SHA256.into()));
+        assert_eq!(
+            worker.state(),
+            &State::UpdateFailed(latest.clone(), MISSING_SHA256.into())
+        );
+
+        worker.install();
+        let _ = incoming.try_recv().unwrap();
+        let target = PathBuf::from(r"C:\Apps\LullNudge.exe.new");
         outgoing
-            .send(Completion::Installed(release, Ok(target.clone())))
+            .send(Completion::Staged(latest.clone(), Ok(Some(target.clone()))))
             .unwrap();
         assert_eq!(worker.poll(), PollOutcome::Restart(target.clone()));
-        assert_eq!(worker.state(), &State::ReadyToRestart(target));
+        assert_eq!(worker.state(), &State::ReadyToRestart(latest));
+        assert_eq!(worker.poll(), PollOutcome::None);
     }
 }

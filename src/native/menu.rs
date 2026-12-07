@@ -411,37 +411,44 @@ impl App {
         }
     }
 
-    pub(super) fn autostart_completed(&mut self) {
-        let error = self.autostart.poll();
-        if self.popup.is_some() {
-            self.draw_menu();
-        }
-        if let Some(err) = error {
-            report_error(&err);
-        }
-    }
+    pub(super) fn drain_background_completions(&mut self) -> bool {
+        // A modal dialog can consume window notifications; re-poll both queues when it closes.
+        loop {
+            let previous = self.autostart.state();
+            let autostart_error = self.autostart.poll();
+            let autostart_changed = self.autostart.state() != previous;
+            if let Some(err) = autostart_error {
+                if self.popup.is_some() && autostart_changed {
+                    self.draw_menu();
+                }
+                report_error(&err);
+                continue;
+            }
 
-    pub(super) fn update_completed(&mut self) -> Result<bool, String> {
-        let outcome = self.updater.poll();
-        match outcome {
-            PollOutcome::Restart(exe_path) => {
-                self.hide_menu();
-                self.restart_after_exit = Some(exe_path);
-                return Ok(false);
+            let outcome = self.updater.poll();
+            let update_changed = outcome != PollOutcome::None;
+            let update_error = match outcome {
+                PollOutcome::Restart(new_path) => match self.updater.apply_staged_update(&new_path)
+                {
+                    Ok(exe_path) => {
+                        self.hide_menu();
+                        self.restart_after_exit = Some(exe_path);
+                        return false;
+                    }
+                    Err(err) => Some(err),
+                },
+                PollOutcome::Error(err) => Some(err),
+                PollOutcome::None | PollOutcome::Changed => None,
+            };
+            if self.popup.is_some() && (autostart_changed || update_changed) {
+                self.draw_menu();
             }
-            PollOutcome::Error(err) => {
-                if self.popup.is_some() {
-                    self.draw_menu();
-                }
+            if let Some(err) = update_error {
                 show_update_error(&err);
-            }
-            PollOutcome::None => {
-                if self.popup.is_some() {
-                    self.draw_menu();
-                }
+            } else {
+                return true;
             }
         }
-        Ok(true)
     }
 
     pub(super) fn hide_menu(&mut self) {

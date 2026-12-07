@@ -76,17 +76,22 @@ fn now() -> u64 {
 }
 
 pub fn report_error(error: &str) {
-    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("LullNudge");
-    let path = dir.join("error.log");
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let saved = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(&path, format!("{stamp}\n{error}\n")));
-    let message = match saved {
-        Ok(()) => format!("{error}\n\n错误记录：{}", path.display()),
-        Err(e) => format!("{error}\n\n写入错误记录失败：{e}"),
+    let message = match std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir).join("LullNudge");
+            let path = dir.join("error.log");
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            match std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(&path, format!("{stamp}\n{error}\n")))
+            {
+                Ok(()) => format!("{error}\n\n错误记录：{}", path.display()),
+                Err(e) => format!("{error}\n\n写入错误记录失败：{e}"),
+            }
+        }
+        None => format!("{error}\n\n写入错误记录失败：LOCALAPPDATA 未设置"),
     };
     unsafe {
         MessageBoxW(
@@ -265,7 +270,10 @@ impl App {
         self.set_timer_rate(high);
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        if !self.drain_background_completions() {
+            return false;
+        }
         let tick_now = now();
         let dt = (tick_now.saturating_sub(self.last_frame_tick) as f32 / 10_000_000.0)
             .clamp(0.001, 0.12);
@@ -279,7 +287,7 @@ impl App {
         self.update_bedtime(tick_now, true);
 
         if self.tick_overlay(tick_now, dt) {
-            return;
+            return true;
         }
 
         let previous_mode = self.effective_mode();
@@ -321,6 +329,7 @@ impl App {
         self.previous_work = worked;
         self.render_work_frame(dt);
         self.update_timer_cadence();
+        true
     }
 
     fn event(&mut self, message: &MSG) -> Result<bool, String> {
@@ -335,9 +344,11 @@ impl App {
             return Ok(true);
         }
         match message.message {
-            WM_TIMER if window == self.monitor => self.tick(),
-            AUTOSTART_COMPLETED if window == self.monitor => self.autostart_completed(),
-            UPDATE_COMPLETED if window == self.monitor => return self.update_completed(),
+            WM_TIMER if window == self.monitor => return Ok(self.tick()),
+            AUTOSTART_COMPLETED | UPDATE_COMPLETED if window == self.monitor => {
+                return Ok(self.drain_background_completions());
+            }
+            CLOSE if window == self.monitor => return Ok(false),
             LAYOUT if window == self.monitor => {
                 if self.drag.is_some() {
                     self.pending_layout = true;
@@ -659,6 +670,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         app.update_timer_cadence();
+        app.updater.cleanup_after_startup();
         let mut message = MSG::default();
         loop {
             let status = GetMessageW(&mut message, null_mut(), 0, 0);
@@ -671,7 +683,12 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             match app.event(&message) {
                 Ok(false) => return Ok(app.restart_after_exit.take()),
                 Ok(true) => (),
-                Err(error) => report_error(&error),
+                Err(error) => {
+                    report_error(&error);
+                    if !app.drain_background_completions() {
+                        return Ok(app.restart_after_exit.take());
+                    }
+                }
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
