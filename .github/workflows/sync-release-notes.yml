@@ -1,0 +1,55 @@
+name: Sync Release Notes
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - CHANGELOG.md
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-release-notes:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync CHANGELOG.md to existing GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if (-not (Test-Path -LiteralPath 'CHANGELOG.md')) {
+            Write-Host 'CHANGELOG.md not found; nothing to sync.'
+            exit 0
+          }
+          $lines = [System.IO.File]::ReadAllLines('CHANGELOG.md', [System.Text.Encoding]::UTF8)
+          $tags = New-Object System.Collections.Generic.List[string]
+          foreach ($line in $lines) {
+            if ($line -match '^##\s+(?:v|V)?(\d+\.\d+\.\d+)(?:\s|\(|$)') {
+              $tags.Add("v$($Matches[1])")
+            }
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($tag in $tags) {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Skipping $tag (GitHub Release does not exist yet)."
+              continue
+            }
+            $notesFile = "dist/notes-$tag.md"
+            & ./scripts/release-notes.ps1 -Tag $tag -OutFile $notesFile
+            gh release edit $tag --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to update GitHub Release notes for $tag."
+            }
+            Write-Host "Updated GitHub Release notes for $tag."
+          }

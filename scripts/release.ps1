@@ -30,6 +30,15 @@ if ($existingLocal) {
     throw "Git tag '$tag' already exists locally."
 }
 
+$changelogPath = Join-Path $repoRoot 'CHANGELOG.md'
+$escapedVersion = [regex]::Escape($cleanVersion)
+$hasChangelogEntry = (Test-Path -LiteralPath $changelogPath) -and (
+    [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8) -match "(?m)^##\s+(?:v|V)?$escapedVersion(?:\s|\(|$)"
+)
+if (-not $hasChangelogEntry) {
+    Write-Warning "No '## $tag' entry found in CHANGELOG.md; GitHub Release will fall back to commit history."
+}
+
 $cargoPath = Join-Path $repoRoot 'Cargo.toml'
 $cargoContent = [System.IO.File]::ReadAllText($cargoPath)
 $versionField = [regex]'(?m)^(version\s*=\s*")([^"]+)(")'

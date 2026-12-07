@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Read and verify version from Cargo.toml
         id: meta
@@ -85,11 +87,15 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $zipFile = "dist/LullNudge-$tag-windows-x64.zip"
+          $notesFile = "dist/release-notes.md"
+          & ./scripts/release-notes.ps1 -Tag $tag -OutFile $notesFile
+
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile --clobber
+            gh release edit $tag --notes-file $notesFile
           } else {
             gh release create $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile `
               --title "LullNudge $tag" `
-              --generate-notes
+              --notes-file $notesFile
           }

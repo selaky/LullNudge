@@ -67,7 +67,7 @@ Invoke-WebRequest 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gn
 .\scripts\install.ps1
 ```
 
-发布新版本到 GitHub Releases（自动递增 `Cargo.toml` / `Cargo.lock` 版本号、运行测试、打 `vX.Y.Z` 标签并推送，触发 GitHub Actions 云端打包发布）：
+发布新版本到 GitHub Releases（可先在 `CHANGELOG.md` 写好 `## vX.Y.Z` 更新说明，未写时自动回退为提交记录；脚本会自动递增 `Cargo.toml` / `Cargo.lock` 版本号、运行测试、打 `vX.Y.Z` 标签并推送，触发 GitHub Actions 云端打包发布）：
 
 ```powershell
 .\scripts\release.ps1 1.0.1
