@@ -7,7 +7,7 @@ use crate::{
     updater::{CURRENT_VERSION, PollOutcome, State as UpdateState},
 };
 use std::result::Result::Ok;
-use std::{mem::size_of, ptr::null_mut};
+use std::{collections::VecDeque, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::{Gdi::*, GdiPlus::*},
@@ -37,6 +37,22 @@ const REMINDER_MODES: [(&str, ReminderMode); 3] = [
     ("声音", ReminderMode::Sound),
     ("静音", ReminderMode::SilentVisual),
 ];
+
+pub(super) enum BackgroundError {
+    Autostart(String),
+    Update(String),
+}
+
+fn next_background_error(
+    overlay_active: bool,
+    overlay_fading_out: bool,
+    pending: &mut VecDeque<BackgroundError>,
+) -> Option<BackgroundError> {
+    if overlay_active || overlay_fading_out {
+        return None;
+    }
+    pending.pop_front()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
@@ -421,15 +437,11 @@ impl App {
         // A modal dialog can consume window notifications; re-poll both queues when it closes.
         loop {
             let previous = self.autostart.state();
-            let autostart_error = self.autostart.poll();
-            let autostart_changed = self.autostart.state() != previous;
-            if let Some(err) = autostart_error {
-                if self.popup.is_some() && autostart_changed {
-                    self.draw_menu();
-                }
-                report_error(&err);
-                continue;
+            if let Some(err) = self.autostart.poll() {
+                self.background_errors
+                    .push_back(BackgroundError::Autostart(err));
             }
+            let autostart_changed = self.autostart.state() != previous;
 
             let outcome = self.updater.poll();
             let update_changed = outcome != PollOutcome::None;
@@ -437,6 +449,7 @@ impl App {
                 PollOutcome::Restart(new_path) => match self.updater.apply_staged_update(&new_path)
                 {
                     Ok(exe_path) => {
+                        self.background_errors.clear();
                         self.hide_menu();
                         self.restart_after_exit = Some(exe_path);
                         return false;
@@ -446,13 +459,21 @@ impl App {
                 PollOutcome::Error(err) => Some(err),
                 PollOutcome::None | PollOutcome::Changed => None,
             };
+            if let Some(err) = update_error {
+                self.background_errors
+                    .push_back(BackgroundError::Update(err));
+            }
             if self.popup.is_some() && (autostart_changed || update_changed) {
                 self.draw_menu();
             }
-            if let Some(err) = update_error {
-                show_update_error(&err);
-            } else {
-                return true;
+            match next_background_error(
+                self.overlay_active(),
+                self.overlay_fade_out.is_some(),
+                &mut self.background_errors,
+            ) {
+                Some(BackgroundError::Autostart(err)) => report_error(&err),
+                Some(BackgroundError::Update(err)) => show_update_error(&err),
+                None => return true,
             }
         }
     }
@@ -1288,6 +1309,25 @@ impl App {
 mod tests {
     use super::*;
     use crate::bedtime::LocalClock;
+
+    #[test]
+    fn background_errors_wait_until_the_overlay_has_finished_fading() {
+        let mut pending = VecDeque::from([
+            BackgroundError::Autostart("autostart error".into()),
+            BackgroundError::Update("update error".into()),
+        ]);
+        assert!(next_background_error(true, false, &mut pending).is_none());
+        assert!(next_background_error(false, true, &mut pending).is_none());
+        assert!(matches!(
+            next_background_error(false, false, &mut pending),
+            Some(BackgroundError::Autostart(err)) if err == "autostart error"
+        ));
+        assert!(matches!(
+            next_background_error(false, false, &mut pending),
+            Some(BackgroundError::Update(err)) if err == "update error"
+        ));
+        assert!(next_background_error(false, false, &mut pending).is_none());
+    }
 
     #[test]
     fn menu_grace_expires_fifteen_seconds_after_opening_or_last_input() {

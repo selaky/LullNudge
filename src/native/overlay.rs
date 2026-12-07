@@ -12,8 +12,8 @@ use crate::{
     },
     audio::{EffectiveMode, SoundCue},
     bedtime::{
-        BedtimePhase, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS, LocalClock,
-        format_overdue_duration, snooze_duration_secs, veil_intensity,
+        BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS,
+        LocalClock, format_overdue_duration, snooze_duration_secs, veil_intensity,
     },
 };
 use std::{mem::size_of, ptr::null_mut};
@@ -24,22 +24,74 @@ use windows_sys::Win32::{
 };
 
 const HOLD_CONFIRM_TICKS: u64 = (HOLD_CONFIRM_SECS * 10_000_000.0) as u64;
+const HOLD_PROGRESS_STEPS: f32 = 1000.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct OverlayFadeOut {
     alpha: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CurtainContent {
+    clock: (u32, u32),
+    overdue_minutes: u64,
+    score: u64,
+    snooze_count: u32,
+    hover: bool,
+    hold_step: u16,
+}
+
+impl CurtainContent {
+    fn new(
+        bedtime: BedtimeSnapshot,
+        score: u64,
+        snooze_count: u32,
+        hover: bool,
+        hold_progress: f32,
+    ) -> Self {
+        Self {
+            clock: (bedtime.clock.hour, bedtime.clock.minute),
+            overdue_minutes: match bedtime.phase {
+                BedtimePhase::PastBedtime { overdue_secs } => overdue_secs / 60,
+                _ => 0,
+            },
+            score,
+            snooze_count,
+            hover,
+            hold_step: (hold_progress.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round() as u16,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverlayFrameCache {
+    curtain: Option<CurtainContent>,
+    alpha: Option<u8>,
+}
+
+impl OverlayFrameCache {
+    fn update_curtain(&mut self, content: CurtainContent) -> bool {
+        self.curtain.replace(content) != Some(content)
+    }
+
+    fn update_presentation(&mut self, alpha: u8, redrawn: bool) -> bool {
+        self.alpha.replace(alpha) != Some(alpha) || redrawn
+    }
+}
+
 pub(super) struct Overlay {
     surface: Surface,
     viewport: OverlayViewport,
+    frame: OverlayFrameCache,
 }
 
 impl Overlay {
-    fn present(&self, window: HWND, alpha: u8) {
-        let origin = self.viewport.desktop_origin;
-        self.surface
-            .present_alpha(window, origin.x, origin.y, alpha);
+    fn present(&mut self, window: HWND, alpha: u8, redrawn: bool) {
+        if self.frame.update_presentation(alpha, redrawn) {
+            let origin = self.viewport.desktop_origin;
+            self.surface
+                .present_alpha(window, origin.x, origin.y, alpha);
+        }
     }
 }
 
@@ -273,9 +325,9 @@ impl App {
                 }
             } else {
                 self.overlay_fade_out = Some(fade);
-                if let Some(overlay) = self.shade.as_ref() {
+                if let Some(overlay) = self.shade.as_mut() {
                     let a = (fade.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    overlay.present(self.overlay, a);
+                    overlay.present(self.overlay, a, false);
                 }
             }
         }
@@ -407,7 +459,11 @@ impl App {
         );
         let surface = Surface::new(width, height, 1.0);
         surface.set_transform(viewport.transform());
-        self.shade = Some(Overlay { surface, viewport });
+        self.shade = Some(Overlay {
+            surface,
+            viewport,
+            frame: OverlayFrameCache::default(),
+        });
         unsafe {
             win(SetWindowPos(
                 self.overlay,
@@ -502,6 +558,7 @@ impl App {
             return;
         }
         self.bedtime_curtain = false;
+        self.shade.as_mut().unwrap().frame.curtain = None;
         self.cancel_snooze_hold();
         self.snooze_hold_progress = 0.0;
         self.snooze_hover = false;
@@ -523,20 +580,36 @@ impl App {
         self.update_timer_cadence();
     }
 
-    fn draw_bedtime_curtain(&self) {
-        let overlay = self.shade.as_ref().unwrap();
-        let Overlay { surface, viewport } = overlay;
+    fn draw_bedtime_curtain(&mut self) {
+        let content = CurtainContent::new(
+            self.bedtime,
+            self.session.score,
+            self.bedtime_snooze_count,
+            self.snooze_hover,
+            self.snooze_hold_progress,
+        );
+        let overlay = self.shade.as_mut().unwrap();
+        let redraw = overlay.frame.update_curtain(content);
+        if redraw {
+            Self::paint_bedtime_curtain(overlay, content);
+        }
+        let alpha = (ease_out_cubic(self.overlay_alpha) * 255.0)
+            .round()
+            .clamp(1.0, 255.0) as u8;
+        overlay.present(self.overlay, alpha, redraw);
+    }
+
+    fn paint_bedtime_curtain(overlay: &Overlay, content: CurtainContent) {
+        let Overlay {
+            surface, viewport, ..
+        } = overlay;
         let (width, height) = (viewport.width, viewport.height);
         let cx = width * 0.5;
         let cy = height * 0.48;
 
         // Deep serene starlight backdrop + gentle moonlit glow
         surface.clear(0xf2080714);
-        let overdue_secs = match self.bedtime.phase {
-            BedtimePhase::PastBedtime { overdue_secs } => overdue_secs,
-            _ => 0,
-        };
-        let accent = if overdue_secs >= 15 * 60 {
+        let accent = if content.overdue_minutes >= 15 {
             Palette::MIDNIGHT
         } else {
             Palette::TWILIGHT
@@ -554,8 +627,9 @@ impl App {
         };
 
         // Giant crisp local wall-clock time
+        let (hour, minute) = content.clock;
         surface.text(
-            &self.bedtime.clock.format_hm(),
+            &format!("{hour:02}:{minute:02}"),
             "Segoe UI",
             108.0,
             true,
@@ -565,10 +639,13 @@ impl App {
         );
 
         // Single honest status line
-        let subtitle = if overdue_secs < 60 {
+        let subtitle = if content.overdue_minutes == 0 {
             "就寝时间".to_owned()
         } else {
-            format!("已晚睡 {}", format_overdue_duration(overdue_secs))
+            format!(
+                "已晚睡 {}",
+                format_overdue_duration(content.overdue_minutes * 60)
+            )
         };
         surface.text(
             &subtitle,
@@ -581,9 +658,9 @@ impl App {
         );
 
         // Quiet today's score summary (only if earned today)
-        if self.session.score > 0 {
+        if content.score > 0 {
             surface.text(
-                &format!("今日积分 {}", self.session.score),
+                &format!("今日积分 {}", content.score),
                 "Microsoft YaHei UI",
                 14.0,
                 false,
@@ -601,8 +678,8 @@ impl App {
             Height: bh,
         } = viewport.snooze_button();
         let radius = bh * 0.5;
-        let hold_p = self.snooze_hold_progress.clamp(0.0, 1.0);
-        let pill_bg = if self.snooze_hover || hold_p > 0.01 {
+        let hold_p = f32::from(content.hold_step) / HOLD_PROGRESS_STEPS;
+        let pill_bg = if content.hover || hold_p > 0.01 {
             0x28ffffff
         } else {
             0x16ffffff
@@ -632,7 +709,7 @@ impl App {
 
         let rim_alpha = if hold_p > 0.01 {
             0.85
-        } else if self.snooze_hover {
+        } else if content.hover {
             0.55
         } else {
             0.28
@@ -647,7 +724,7 @@ impl App {
             1.1,
         );
 
-        let next_mins = snooze_duration_secs(self.bedtime_snooze_count) / 60;
+        let next_mins = snooze_duration_secs(content.snooze_count) / 60;
         let btn_label = format!("按住延后 {next_mins} 分钟");
         surface.text(
             &btn_label,
@@ -660,24 +737,21 @@ impl App {
                 Width: bw,
                 Height: bh,
             },
-            if self.snooze_hover || hold_p > 0.01 {
+            if content.hover || hold_p > 0.01 {
                 0xfff8f6ff
             } else {
                 0xffd6d2e8
             },
             true,
         );
-
-        let alpha = (ease_out_cubic(self.overlay_alpha) * 255.0)
-            .round()
-            .clamp(1.0, 255.0) as u8;
-        overlay.present(self.overlay, alpha);
     }
 
-    fn draw_overlay(&self) {
+    fn draw_overlay(&mut self) {
         let (rest, start) = self.rest.as_ref().unwrap();
-        let overlay = self.shade.as_ref().unwrap();
-        let Overlay { surface, viewport } = overlay;
+        let overlay = self.shade.as_mut().unwrap();
+        let Overlay {
+            surface, viewport, ..
+        } = overlay;
         let elapsed_f = now().saturating_sub(*start) as f32 / 10_000_000.0;
         let remaining = rest.duration.saturating_sub(elapsed_f as u64);
         let progress = (1.0 - elapsed_f / rest.duration.max(1) as f32).clamp(0.0, 1.0);
@@ -796,7 +870,7 @@ impl App {
         let alpha = (ease_out_cubic(self.overlay_alpha) * 255.0)
             .round()
             .clamp(1.0, 255.0) as u8;
-        overlay.present(self.overlay, alpha);
+        overlay.present(self.overlay, alpha, true);
     }
 
     pub(super) fn bedtime_stage_code(phase: BedtimePhase) -> u8 {
@@ -997,6 +1071,69 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bedtime::BedtimeConfig;
+
+    #[test]
+    fn curtain_cache_draws_once_and_only_presents_changes() {
+        let content = CurtainContent {
+            clock: (23, 45),
+            overdue_minutes: 15,
+            score: 10,
+            snooze_count: 0,
+            hover: false,
+            hold_step: 0,
+        };
+        let mut cache = OverlayFrameCache::default();
+        let frame = |cache: &mut OverlayFrameCache, content, alpha| {
+            let redraw = cache.update_curtain(content);
+            (redraw, cache.update_presentation(alpha, redraw))
+        };
+        assert_eq!(frame(&mut cache, content, 40), (true, true));
+        assert_eq!(frame(&mut cache, content, 180), (false, true));
+        assert_eq!(frame(&mut cache, content, 180), (false, false));
+        let hovered = CurtainContent {
+            hover: true,
+            ..content
+        };
+        assert_eq!(frame(&mut cache, hovered, 180), (true, true));
+        assert_eq!(
+            frame(&mut OverlayFrameCache::default(), hovered, 180),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn curtain_content_ignores_seconds_and_substep_hold_progress() {
+        let config = BedtimeConfig {
+            minutes: 23 * 60 + 30,
+            ..BedtimeConfig::default()
+        };
+        let bedtime_at = |minute, second| {
+            config.evaluate(LocalClock {
+                year: 2026,
+                month: 12,
+                day: 4,
+                hour: 23,
+                minute,
+                second,
+            })
+        };
+        let bedtime = bedtime_at(44, 58);
+        let content = CurtainContent::new(bedtime, 10, 0, false, 0.25);
+        assert_eq!(
+            content,
+            CurtainContent::new(bedtime_at(44, 59), 10, 0, false, 0.2504)
+        );
+        let new_minute = CurtainContent::new(bedtime_at(45, 0), 10, 0, false, 0.25);
+        assert_eq!(
+            (content.overdue_minutes, new_minute.overdue_minutes),
+            (14, 15)
+        );
+        assert_eq!(new_minute.clock, (23, 45));
+        assert_ne!(content, CurtainContent::new(bedtime, 20, 0, false, 0.25));
+        assert_ne!(content, CurtainContent::new(bedtime, 10, 1, false, 0.25));
+        assert_ne!(content, CurtainContent::new(bedtime, 10, 0, false, 0.251));
+    }
 
     #[test]
     fn capsule_can_start_normal_rest_until_bedtime_snooze_expires() {

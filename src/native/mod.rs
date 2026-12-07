@@ -7,7 +7,7 @@ mod widget;
 use self::{
     gdi::{GdiPlus, Surface},
     geometry::{Dock, monitor_at},
-    menu::{BedtimeSegment, MenuAction, MenuModel},
+    menu::{BackgroundError, BedtimeSegment, MenuAction, MenuModel},
     overlay::{Overlay, OverlayFadeOut},
 };
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     updater,
 };
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     os::windows::{
         ffi::OsStrExt,
@@ -98,7 +99,7 @@ pub fn report_error(error: &str) {
             null_mut(),
             wide(message).as_ptr(),
             w!("LullNudge — 程序发生错误"),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
 }
@@ -110,7 +111,7 @@ pub(super) fn show_update_error(error: &str) {
             null_mut(),
             wide(message).as_ptr(),
             w!("LullNudge — 更新失败"),
-            MB_OK | MB_ICONWARNING,
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
         );
     }
 }
@@ -175,6 +176,7 @@ struct App {
     hover_bedtime_seg: Option<BedtimeSegment>,
     autostart: autostart::Worker,
     updater: updater::Worker,
+    background_errors: VecDeque<BackgroundError>,
     next_update_check: u64,
     restart_after_exit: Option<PathBuf>,
     reminder_mode: ReminderMode,
@@ -330,6 +332,10 @@ impl App {
         self.previous_work = worked;
         self.render_work_frame(dt);
         self.update_timer_cadence();
+        // The fading window may have been hidden by tick_overlay above.
+        if self.overlay_fade_out.is_none() && !self.background_errors.is_empty() {
+            return self.drain_background_completions();
+        }
         true
     }
 
@@ -657,6 +663,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             hover_bedtime_seg: None,
             autostart,
             updater,
+            background_errors: VecDeque::new(),
             next_update_check: tick + updater::STARTUP_CHECK_DELAY_TICKS,
             restart_after_exit: None,
             reminder_mode: ReminderMode::load(),
