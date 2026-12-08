@@ -3,7 +3,7 @@ use super::{
     gdi::Surface,
     geometry::{OverlayViewport, monitor_rects},
     menu::menu_blocks_bedtime,
-    now, win,
+    now, show_shutdown_error, win,
 };
 use crate::{
     anim::{
@@ -15,8 +15,9 @@ use crate::{
         BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS,
         LocalClock, format_overdue_duration, snooze_duration_secs, veil_intensity,
     },
+    power,
 };
-use std::{mem::size_of, ptr::null_mut};
+use std::{mem::size_of, ptr::null_mut, result::Result::Ok};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::GdiPlus::*,
@@ -25,6 +26,49 @@ use windows_sys::Win32::{
 
 const HOLD_CONFIRM_TICKS: u64 = (HOLD_CONFIRM_SECS * 10_000_000.0) as u64;
 const HOLD_PROGRESS_STEPS: f32 = 1000.0;
+const CURTAIN_INTERACT_GUARD_TICKS: u64 = 3_000_000;
+const SHUTDOWN_COUNTDOWN_SECS: u64 = 3;
+const SHUTDOWN_COUNTDOWN_TICKS: u64 = SHUTDOWN_COUNTDOWN_SECS * 10_000_000;
+const SHUTDOWN_GRACE_SECS: u64 = 120;
+const CURTAIN_BUTTON_WIDTH: f32 = 188.0;
+const CURTAIN_BUTTON_HEIGHT: f32 = 44.0;
+const CURTAIN_BUTTON_GAP: f32 = 14.0;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct CurtainState {
+    pub(super) active: bool,
+    pub(super) opened_at: u64,
+    pub(super) snooze_hold_started: Option<u64>,
+    pub(super) snooze_hold_mouse: bool,
+    pub(super) snooze_hold_progress: f32,
+    pub(super) snooze_hover: bool,
+    pub(super) shutdown_hover: bool,
+    pub(super) shutdown_pressed: bool,
+    pub(super) shutdown_countdown_started: Option<u64>,
+    pub(super) shutdown_grace_until: Option<u64>,
+}
+
+impl CurtainState {
+    pub(super) fn is_animating(&self) -> bool {
+        self.snooze_hold_started.is_some()
+            || self.snooze_hold_progress > 0.001
+            || self.shutdown_countdown_started.is_some()
+    }
+
+    pub(super) fn in_shutdown_grace(&self, tick_now: u64) -> bool {
+        in_shutdown_grace(self.shutdown_grace_until, tick_now)
+    }
+
+    fn reset_interaction(&mut self) {
+        self.snooze_hold_started = None;
+        self.snooze_hold_mouse = false;
+        self.snooze_hold_progress = 0.0;
+        self.snooze_hover = false;
+        self.shutdown_hover = false;
+        self.shutdown_pressed = false;
+        self.shutdown_countdown_started = None;
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct OverlayFadeOut {
@@ -39,6 +83,10 @@ struct CurtainContent {
     snooze_count: u32,
     hover: bool,
     hold_step: u16,
+    shutdown_hover: bool,
+    shutdown_pressed: bool,
+    shutdown_remaining_secs: u8,
+    shutdown_step: u16,
 }
 
 impl CurtainContent {
@@ -46,9 +94,17 @@ impl CurtainContent {
         bedtime: BedtimeSnapshot,
         score: u64,
         snooze_count: u32,
-        hover: bool,
-        hold_progress: f32,
+        curtain: &CurtainState,
+        tick_now: u64,
     ) -> Self {
+        let (shutdown_remaining_secs, shutdown_step) =
+            match shutdown_countdown_state(curtain.shutdown_countdown_started, tick_now) {
+                Some((secs, ratio)) => (
+                    secs,
+                    (ratio.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round() as u16,
+                ),
+                None => (0, 0),
+            };
         Self {
             clock: (bedtime.clock.hour, bedtime.clock.minute),
             overdue_minutes: match bedtime.phase {
@@ -57,8 +113,13 @@ impl CurtainContent {
             },
             score,
             snooze_count,
-            hover,
-            hold_step: (hold_progress.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round() as u16,
+            hover: curtain.snooze_hover,
+            hold_step: (curtain.snooze_hold_progress.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round()
+                as u16,
+            shutdown_hover: curtain.shutdown_hover,
+            shutdown_pressed: curtain.shutdown_pressed,
+            shutdown_remaining_secs,
+            shutdown_step,
         }
     }
 }
@@ -105,12 +166,21 @@ impl OverlayViewport {
         }
     }
 
+    fn shutdown_button(&self) -> RectF {
+        RectF {
+            X: self.width * 0.5 - CURTAIN_BUTTON_WIDTH - CURTAIN_BUTTON_GAP * 0.5,
+            Y: self.height * 0.48 + 162.0,
+            Width: CURTAIN_BUTTON_WIDTH,
+            Height: CURTAIN_BUTTON_HEIGHT,
+        }
+    }
+
     fn snooze_button(&self) -> RectF {
         RectF {
-            X: self.width * 0.5 - 94.0,
+            X: self.width * 0.5 + CURTAIN_BUTTON_GAP * 0.5,
             Y: self.height * 0.48 + 162.0,
-            Width: 188.0,
-            Height: 44.0,
+            Width: CURTAIN_BUTTON_WIDTH,
+            Height: CURTAIN_BUTTON_HEIGHT,
         }
     }
 
@@ -118,6 +188,25 @@ impl OverlayViewport {
         let (x, y) = self.logical_point(point);
         (rect.X..rect.X + rect.Width).contains(&x) && (rect.Y..rect.Y + rect.Height).contains(&y)
     }
+}
+
+fn curtain_interact_ready(opened_at: u64, tick: u64) -> bool {
+    tick.saturating_sub(opened_at) >= CURTAIN_INTERACT_GUARD_TICKS
+}
+
+fn shutdown_confirmed(start: Option<u64>, tick: u64) -> bool {
+    start.is_some_and(|start| tick.saturating_sub(start) >= SHUTDOWN_COUNTDOWN_TICKS)
+}
+
+fn shutdown_countdown_state(start: Option<u64>, tick: u64) -> Option<(u8, f32)> {
+    let start = start?;
+    let elapsed = tick.saturating_sub(start);
+    let remaining_ticks = SHUTDOWN_COUNTDOWN_TICKS.saturating_sub(elapsed);
+    let remaining_secs = remaining_ticks
+        .div_ceil(10_000_000)
+        .clamp(1, SHUTDOWN_COUNTDOWN_SECS) as u8;
+    let ratio = (remaining_ticks as f32 / SHUTDOWN_COUNTDOWN_TICKS as f32).clamp(0.0, 1.0);
+    Some((remaining_secs, ratio))
 }
 
 fn snooze_confirmed(start: Option<u64>, tick: u64) -> bool {
@@ -131,8 +220,28 @@ fn snooze_progress(fill: f32, start: Option<u64>, tick: u64, dt: f32) -> f32 {
     (fill - dt / 0.22).max(target)
 }
 
-fn bedtime_curtain_due(phase: BedtimePhase, snooze_until: Option<u64>, tick_now: u64) -> bool {
-    phase.is_past() && snooze_until.is_none_or(|until| tick_now >= until)
+fn in_shutdown_grace(grace_until: Option<u64>, tick_now: u64) -> bool {
+    grace_until.is_some_and(|until| tick_now < until)
+}
+
+fn bedtime_curtain_due(
+    phase: BedtimePhase,
+    snooze_until: Option<u64>,
+    shutdown_grace_until: Option<u64>,
+    tick_now: u64,
+) -> bool {
+    phase.is_past()
+        && snooze_until.is_none_or(|until| tick_now >= until)
+        && !in_shutdown_grace(shutdown_grace_until, tick_now)
+}
+
+fn veil_target_intensity(phase: BedtimePhase, overlay_active: bool, shutdown_grace: bool) -> f32 {
+    match phase {
+        BedtimePhase::PastBedtime { overdue_secs } if !overlay_active && !shutdown_grace => {
+            veil_intensity(overdue_secs)
+        }
+        _ => 0.0,
+    }
 }
 
 fn rest_close_requested(message: &MSG, rest_active: bool) -> bool {
@@ -172,7 +281,7 @@ impl App {
                     }
                 }
             }
-            if self.rest.is_some() || self.bedtime_curtain {
+            if self.rest.is_some() || self.curtain.active {
                 self.prepare_overlay();
             }
         }
@@ -332,26 +441,30 @@ impl App {
             }
         }
 
-        self.update_veil(dt);
+        self.update_veil(tick_now, dt);
 
-        if self.bedtime_curtain {
+        if self.curtain.active {
             if self.overlay_alpha < 1.0 {
                 self.overlay_alpha = (self.overlay_alpha + dt / 0.36).min(1.0);
             }
-            if self.snooze_hold_started.is_some() && !self.snooze_input_active() {
+            if shutdown_confirmed(self.curtain.shutdown_countdown_started, tick_now) {
+                self.commit_bedtime_shutdown(tick_now);
+                return true;
+            }
+            if self.curtain.snooze_hold_started.is_some() && !self.snooze_input_active() {
                 self.cancel_snooze_hold();
             }
-            self.snooze_hold_progress = snooze_progress(
-                self.snooze_hold_progress,
-                self.snooze_hold_started,
+            self.curtain.snooze_hold_progress = snooze_progress(
+                self.curtain.snooze_hold_progress,
+                self.curtain.snooze_hold_started,
                 tick_now,
                 dt,
             );
-            if snooze_confirmed(self.snooze_hold_started, tick_now) {
+            if snooze_confirmed(self.curtain.snooze_hold_started, tick_now) {
                 self.commit_bedtime_snooze();
                 return true;
             }
-            self.draw_bedtime_curtain();
+            self.draw_bedtime_curtain(tick_now);
             self.update_timer_cadence();
         } else if let Some((rest, start)) = self.rest.as_ref() {
             if self.overlay_alpha < 1.0 {
@@ -369,21 +482,20 @@ impl App {
         true
     }
 
-    fn veil_target(&self) -> f32 {
-        match self.bedtime.phase {
-            BedtimePhase::PastBedtime { overdue_secs } if !self.overlay_active() => {
-                veil_intensity(overdue_secs)
-            }
-            _ => 0.0,
-        }
+    fn veil_target(&self, tick_now: u64) -> f32 {
+        veil_target_intensity(
+            self.bedtime.phase,
+            self.overlay_active(),
+            self.curtain.in_shutdown_grace(tick_now),
+        )
     }
 
-    pub(super) fn veil_animating(&self) -> bool {
-        (self.veil_alpha - self.veil_target()).abs() > 0.005
+    pub(super) fn veil_animating(&self, tick_now: u64) -> bool {
+        (self.veil_alpha - self.veil_target(tick_now)).abs() > 0.005
     }
 
-    pub(super) fn update_veil(&mut self, dt: f32) {
-        let target = self.veil_target();
+    pub(super) fn update_veil(&mut self, tick_now: u64, dt: f32) {
+        let target = self.veil_target(tick_now);
 
         let speed = if target > self.veil_alpha {
             1.0 / 0.85
@@ -444,7 +556,13 @@ impl App {
     }
 
     pub(super) fn overlay_active(&self) -> bool {
-        self.rest.is_some() || self.bedtime_curtain
+        self.rest.is_some() || self.curtain.active
+    }
+
+    pub(super) fn dialogs_deferred(&self, tick_now: u64) -> bool {
+        self.overlay_active()
+            || self.overlay_fade_out.is_some()
+            || self.curtain.in_shutdown_grace(tick_now)
     }
 
     fn prepare_overlay(&mut self) {
@@ -475,8 +593,8 @@ impl App {
                 SWP_NOACTIVATE,
             ));
         }
-        if self.bedtime_curtain {
-            self.draw_bedtime_curtain();
+        if self.curtain.active {
+            self.draw_bedtime_curtain(now());
         } else if self.rest.is_some() {
             self.draw_overlay();
         }
@@ -520,7 +638,12 @@ impl App {
 
     pub(super) fn try_begin_bedtime_curtain(&mut self, tick_now: u64, play_sound: bool) -> bool {
         if self.overlay_active()
-            || !bedtime_curtain_due(self.bedtime.phase, self.bedtime_snooze_until, tick_now)
+            || !bedtime_curtain_due(
+                self.bedtime.phase,
+                self.bedtime_snooze_until,
+                self.curtain.shutdown_grace_until,
+                tick_now,
+            )
         {
             return false;
         }
@@ -532,11 +655,11 @@ impl App {
         self.set_veil_visible(false);
         self.overlay_fade_out = None;
         self.overlay_alpha = 0.04;
-        self.bedtime_curtain = true;
         self.bedtime_startup_grace_until = None;
-        self.curtain_open_ticks = now();
-        self.snooze_hold_progress = 0.0;
-        self.snooze_hover = false;
+        self.curtain.shutdown_grace_until = None;
+        self.curtain.active = true;
+        self.curtain.opened_at = now();
+        self.curtain.reset_interaction();
         self.prepare_overlay();
         unsafe {
             ShowWindow(self.overlay, SW_SHOW);
@@ -554,18 +677,52 @@ impl App {
     }
 
     fn close_bedtime_curtain(&mut self) {
-        if !self.bedtime_curtain {
+        if !self.curtain.active {
             return;
         }
-        self.bedtime_curtain = false;
+        self.curtain.active = false;
         self.shade.as_mut().unwrap().frame.curtain = None;
-        self.cancel_snooze_hold();
-        self.snooze_hold_progress = 0.0;
-        self.snooze_hover = false;
+        self.release_overlay_capture();
+        self.curtain.reset_interaction();
         self.overlay_fade_out = Some(OverlayFadeOut {
             alpha: self.overlay_alpha.max(0.05),
         });
         self.update_timer_cadence();
+    }
+
+    fn dismiss_bedtime_curtain_immediately(&mut self) {
+        self.curtain.active = false;
+        self.release_overlay_capture();
+        self.curtain.reset_interaction();
+        self.overlay_fade_out = None;
+        self.shade = None;
+        unsafe {
+            ShowWindow(self.overlay, SW_HIDE);
+        }
+        self.set_veil_visible(false);
+    }
+
+    fn commit_bedtime_shutdown(&mut self, tick_now: u64) {
+        // Hide the topmost curtain and suppress the nightfall veil/background dialogs for a
+        // short grace period so Windows's "apps preventing shutdown" prompt and unsaved dialogs
+        // are never covered or interrupted.
+        self.curtain.shutdown_grace_until = Some(tick_now + SHUTDOWN_GRACE_SECS * 10_000_000);
+        self.dismiss_bedtime_curtain_immediately();
+        match power::shutdown_now() {
+            Ok(()) => {
+                self.render_work_frame(0.0);
+                self.update_timer_cadence();
+            }
+            Err(err) => {
+                self.curtain.shutdown_grace_until = None;
+                self.render_work_frame(0.0);
+                self.update_timer_cadence();
+                show_shutdown_error(&err);
+                let after_dialog = now();
+                self.update_bedtime(after_dialog, false);
+                self.try_begin_bedtime_curtain(after_dialog, false);
+            }
+        }
     }
 
     fn commit_bedtime_snooze(&mut self) {
@@ -580,13 +737,13 @@ impl App {
         self.update_timer_cadence();
     }
 
-    fn draw_bedtime_curtain(&mut self) {
+    fn draw_bedtime_curtain(&mut self, tick_now: u64) {
         let content = CurtainContent::new(
             self.bedtime,
             self.session.score,
             self.bedtime_snooze_count,
-            self.snooze_hover,
-            self.snooze_hold_progress,
+            &self.curtain,
+            tick_now,
         );
         let overlay = self.shade.as_mut().unwrap();
         let redraw = overlay.frame.update_curtain(content);
@@ -597,6 +754,49 @@ impl App {
             .round()
             .clamp(1.0, 255.0) as u8;
         overlay.present(self.overlay, alpha, redraw);
+    }
+
+    fn draw_progress_pill(
+        surface: &Surface,
+        rect: RectF,
+        base_bg: u32,
+        fill_ratio: f32,
+        fill_gradient: [u32; 2],
+        border_color: u32,
+        border_width: f32,
+    ) {
+        let RectF {
+            X: x,
+            Y: y,
+            Width: w,
+            Height: h,
+        } = rect;
+        let radius = h * 0.5;
+        surface.fill_rounded_rect(x, y, w, h, radius, base_bg);
+        if fill_ratio > 0.004 {
+            let clip = surface.rounded_path(x, y, w, h, radius);
+            surface.clip_path(&clip);
+            surface.fill_linear_gradient_rect(
+                x,
+                y,
+                w * fill_ratio,
+                h,
+                PointF { X: x, Y: y },
+                PointF { X: x + w, Y: y },
+                &fill_gradient,
+                &[0.0, 1.0],
+            );
+            surface.reset_clip();
+        }
+        surface.stroke_rounded_rect(
+            x + 0.5,
+            y + 0.5,
+            w - 1.0,
+            h - 1.0,
+            radius,
+            border_color,
+            border_width,
+        );
     }
 
     fn paint_bedtime_curtain(overlay: &Overlay, content: CurtainContent) {
@@ -670,43 +870,85 @@ impl App {
             );
         }
 
-        // Hold-to-snooze pill button (frictioned 1.5s hold breaks autopilot dismissal)
-        let RectF {
-            X: bx,
-            Y: by,
-            Width: bw,
-            Height: bh,
-        } = viewport.snooze_button();
-        let radius = bh * 0.5;
-        let hold_p = f32::from(content.hold_step) / HOLD_PROGRESS_STEPS;
-        let pill_bg = if content.hover || hold_p > 0.01 {
-            0x28ffffff
+        // Primary shutdown pill button (click to start 3s cancelable countdown)
+        let shutdown_rect = viewport.shutdown_button();
+        if content.shutdown_remaining_secs > 0 {
+            let rem_ratio = f32::from(content.shutdown_step) / HOLD_PROGRESS_STEPS;
+            Self::draw_progress_pill(
+                surface,
+                shutdown_rect,
+                if content.shutdown_hover {
+                    0x44ff5c54
+                } else {
+                    0x30ff5c54
+                },
+                rem_ratio,
+                [0xdcff6b63, 0xe4d93848],
+                if content.shutdown_hover {
+                    0xffffa8a2
+                } else {
+                    0xd8ff8078
+                },
+                1.2,
+            );
+            let countdown_label =
+                format!("{} 秒后关机 · 点击取消", content.shutdown_remaining_secs);
+            surface.text(
+                &countdown_label,
+                "Microsoft YaHei UI",
+                13.5,
+                true,
+                shutdown_rect,
+                0xffffffff,
+                true,
+            );
         } else {
-            0x16ffffff
-        };
-        surface.fill_rounded_rect(bx, by, bw, bh, radius, pill_bg);
-
-        if hold_p > 0.004 {
-            {
-                let clip = surface.rounded_path(bx, by, bw, bh, radius);
-                surface.clip_path(&clip);
-                surface.fill_linear_gradient_rect(
-                    bx,
-                    by,
-                    bw * hold_p,
-                    bh,
-                    PointF { X: bx, Y: by },
-                    PointF { X: bx + bw, Y: by },
-                    &[
-                        Palette::TWILIGHT.mid.argb(0.86),
-                        Palette::MIDNIGHT.mid.argb(0.92),
-                    ],
-                    &[0.0, 1.0],
-                );
-                surface.reset_clip();
-            }
+            let idle_bg = if content.shutdown_pressed {
+                Palette::TWILIGHT.mid.argb(0.56)
+            } else if content.shutdown_hover {
+                Palette::TWILIGHT.mid.argb(0.42)
+            } else {
+                Palette::TWILIGHT.mid.argb(0.26)
+            };
+            let idle_rim = if content.shutdown_pressed {
+                Palette::TWILIGHT.top.argb(0.95)
+            } else if content.shutdown_hover {
+                Palette::TWILIGHT.top.argb(0.86)
+            } else {
+                Palette::TWILIGHT.top.argb(0.54)
+            };
+            let idle_fg = if content.shutdown_hover || content.shutdown_pressed {
+                0xffffffff
+            } else {
+                0xfff2eeff
+            };
+            Self::draw_progress_pill(surface, shutdown_rect, idle_bg, 0.0, [0, 0], idle_rim, 1.1);
+            surface.draw_power_icon(
+                shutdown_rect.X + 62.0,
+                shutdown_rect.Y + shutdown_rect.Height * 0.5 + 0.5,
+                5.5,
+                idle_fg,
+                1.55,
+            );
+            surface.text_aligned(
+                "立即关机",
+                "Microsoft YaHei UI",
+                14.0,
+                false,
+                RectF {
+                    X: shutdown_rect.X + 75.5,
+                    Y: shutdown_rect.Y,
+                    Width: shutdown_rect.Width - 75.5,
+                    Height: shutdown_rect.Height,
+                },
+                idle_fg,
+                StringAlignmentNear,
+            );
         }
 
+        // Hold-to-snooze pill button (frictioned 1.5s hold breaks autopilot dismissal)
+        let snooze_rect = viewport.snooze_button();
+        let hold_p = f32::from(content.hold_step) / HOLD_PROGRESS_STEPS;
         let rim_alpha = if hold_p > 0.01 {
             0.85
         } else if content.hover {
@@ -714,12 +956,19 @@ impl App {
         } else {
             0.28
         };
-        surface.stroke_rounded_rect(
-            bx + 0.5,
-            by + 0.5,
-            bw - 1.0,
-            bh - 1.0,
-            radius,
+        Self::draw_progress_pill(
+            surface,
+            snooze_rect,
+            if content.hover || hold_p > 0.01 {
+                0x28ffffff
+            } else {
+                0x16ffffff
+            },
+            hold_p,
+            [
+                Palette::TWILIGHT.mid.argb(0.86),
+                Palette::MIDNIGHT.mid.argb(0.92),
+            ],
             accent.top.argb(rim_alpha),
             1.1,
         );
@@ -731,12 +980,7 @@ impl App {
             "Microsoft YaHei UI",
             14.0,
             hold_p > 0.01,
-            RectF {
-                X: bx,
-                Y: by,
-                Width: bw,
-                Height: bh,
-            },
+            snooze_rect,
             if content.hover || hold_p > 0.01 {
                 0xfff8f6ff
             } else {
@@ -893,7 +1137,8 @@ impl App {
             self.bedtime_snooze_count = 0;
             self.bedtime_snooze_duration = FIRST_SNOOZE_SECS;
             self.bedtime_prev_stage = 0;
-            if self.bedtime_curtain && !snap.phase.is_past() {
+            self.curtain.shutdown_grace_until = None;
+            if self.curtain.active && !snap.phase.is_past() {
                 self.close_bedtime_curtain();
             }
         }
@@ -906,7 +1151,8 @@ impl App {
                 self.bedtime_snooze_until = None;
             }
             self.bedtime_startup_grace_until = None;
-            if self.bedtime_curtain {
+            self.curtain.shutdown_grace_until = None;
+            if self.curtain.active {
                 self.close_bedtime_curtain();
             }
         }
@@ -934,14 +1180,28 @@ impl App {
         self.sync_open_menu_bedtime();
     }
 
-    fn cancel_snooze_hold(&mut self) {
-        self.snooze_hold_started = None;
-        self.snooze_hold_mouse = false;
+    fn release_overlay_capture(&self) {
         unsafe {
             if GetCapture() == self.overlay {
                 ReleaseCapture();
             }
         }
+    }
+
+    fn cancel_snooze_hold(&mut self) {
+        self.curtain.snooze_hold_started = None;
+        self.curtain.snooze_hold_mouse = false;
+        self.release_overlay_capture();
+    }
+
+    fn cancel_shutdown_countdown(&mut self) {
+        self.curtain.shutdown_countdown_started = None;
+        self.curtain.shutdown_pressed = false;
+    }
+
+    fn shutdown_hit(&self, point: POINT) -> bool {
+        let viewport = &self.shade.as_ref().unwrap().viewport;
+        viewport.hits(viewport.shutdown_button(), point)
     }
 
     fn snooze_hit(&self, point: POINT) -> bool {
@@ -956,7 +1216,7 @@ impl App {
 
     fn snooze_input_active(&self) -> bool {
         unsafe {
-            if self.snooze_hold_mouse {
+            if self.curtain.snooze_hold_mouse {
                 let mut point = POINT::default();
                 GetCapture() == self.overlay
                     && GetCursorPos(&mut point) != 0
@@ -985,51 +1245,121 @@ impl App {
     pub(super) fn overlay_event(&mut self, message: &MSG) {
         match message.message {
             _ if rest_close_requested(message, self.rest.is_some()) => self.finish_rest(false),
-            WM_LBUTTONDOWN if self.bedtime_curtain && self.snooze_hit(message.pt) => {
-                if self.snooze_hold_started.is_none() {
-                    self.snooze_hold_started = Some(now());
-                    self.snooze_hold_mouse = true;
-                    self.snooze_hover = true;
+            WM_LBUTTONDOWN if self.curtain.active && self.shutdown_hit(message.pt) => {
+                let tick = now();
+                if self.curtain.shutdown_countdown_started.is_some() {
+                    self.cancel_shutdown_countdown();
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain(tick);
+                } else if curtain_interact_ready(self.curtain.opened_at, tick) {
+                    self.cancel_snooze_hold();
+                    self.curtain.shutdown_pressed = true;
+                    self.curtain.shutdown_hover = true;
+                    unsafe {
+                        SetForegroundWindow(self.overlay);
+                        SetFocus(self.overlay);
+                    }
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain(tick);
+                }
+            }
+            WM_LBUTTONDOWN if self.curtain.active && self.snooze_hit(message.pt) => {
+                let tick = now();
+                let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
+                    || self.curtain.shutdown_pressed;
+                self.cancel_shutdown_countdown();
+                if self.curtain.snooze_hold_started.is_none() {
+                    self.curtain.snooze_hold_started = Some(tick);
+                    self.curtain.snooze_hold_mouse = true;
+                    self.curtain.snooze_hover = true;
                     unsafe {
                         SetForegroundWindow(self.overlay);
                         SetFocus(self.overlay);
                         SetCapture(self.overlay);
                     }
                     self.update_timer_cadence();
-                    self.draw_bedtime_curtain();
+                    self.draw_bedtime_curtain(tick);
+                } else if had_shutdown {
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain(tick);
                 }
             }
-            WM_LBUTTONUP if self.bedtime_curtain && self.snooze_hold_mouse => {
-                self.cancel_snooze_hold();
-                self.update_timer_cadence();
+            WM_LBUTTONUP if self.curtain.active => {
+                let tick = now();
+                let mut changed = false;
+                if self.curtain.shutdown_pressed {
+                    self.curtain.shutdown_pressed = false;
+                    changed = true;
+                    if self.shutdown_hit(message.pt)
+                        && self.curtain.shutdown_countdown_started.is_none()
+                    {
+                        self.cancel_snooze_hold();
+                        self.curtain.shutdown_countdown_started = Some(tick);
+                    }
+                }
+                if self.curtain.snooze_hold_mouse {
+                    self.cancel_snooze_hold();
+                    changed = true;
+                }
+                if changed {
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain(tick);
+                }
             }
-            BLUR | CANCEL_DRAG if self.bedtime_curtain => {
+            BLUR if self.curtain.active => {
+                let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
+                    || self.curtain.shutdown_pressed;
                 self.cancel_snooze_hold();
+                self.cancel_shutdown_countdown();
                 self.update_timer_cadence();
+                if had_shutdown {
+                    self.draw_bedtime_curtain(now());
+                }
+            }
+            CANCEL_DRAG if self.curtain.active => {
+                let was_pressed = self.curtain.shutdown_pressed;
+                self.cancel_snooze_hold();
+                self.curtain.shutdown_pressed = false;
+                self.update_timer_cadence();
+                if was_pressed {
+                    self.draw_bedtime_curtain(now());
+                }
             }
             WM_LBUTTONUP if self.rest.is_some() && self.close_hit(message.pt) => {
                 self.finish_rest(false);
             }
-            WM_MOUSEMOVE if self.bedtime_curtain => {
-                let hover = self.snooze_hit(message.pt);
-                if self.snooze_hold_mouse && !hover {
+            WM_MOUSEMOVE if self.curtain.active => {
+                let snooze_hover = self.snooze_hit(message.pt);
+                let shutdown_hover = self.shutdown_hit(message.pt);
+                if self.curtain.snooze_hold_mouse && !snooze_hover {
                     self.cancel_snooze_hold();
                     self.update_timer_cadence();
                 }
-                self.track_overlay_hover(hover);
-                if self.snooze_hover != hover {
-                    self.snooze_hover = hover;
-                    self.draw_bedtime_curtain();
+                let pressed_cleared = self.curtain.shutdown_pressed && !shutdown_hover;
+                if pressed_cleared {
+                    self.curtain.shutdown_pressed = false;
+                }
+                self.track_overlay_hover(snooze_hover || shutdown_hover);
+                if self.curtain.snooze_hover != snooze_hover
+                    || self.curtain.shutdown_hover != shutdown_hover
+                    || pressed_cleared
+                {
+                    self.curtain.snooze_hover = snooze_hover;
+                    self.curtain.shutdown_hover = shutdown_hover;
+                    self.draw_bedtime_curtain(now());
                 }
             }
-            WM_MOUSELEAVE if self.bedtime_curtain => {
-                if self.snooze_hold_mouse {
+            WM_MOUSELEAVE if self.curtain.active => {
+                if self.curtain.snooze_hold_mouse {
                     self.cancel_snooze_hold();
                     self.update_timer_cadence();
                 }
-                if self.snooze_hover {
-                    self.snooze_hover = false;
-                    self.draw_bedtime_curtain();
+                let was_pressed = self.curtain.shutdown_pressed;
+                self.curtain.shutdown_pressed = false;
+                if self.curtain.snooze_hover || self.curtain.shutdown_hover || was_pressed {
+                    self.curtain.snooze_hover = false;
+                    self.curtain.shutdown_hover = false;
+                    self.draw_bedtime_curtain(now());
                 }
             }
             WM_MOUSEMOVE if self.rest.is_some() => {
@@ -1044,21 +1374,36 @@ impl App {
                 self.close_hover = false;
                 self.draw_overlay();
             }
-            WM_KEYDOWN if self.bedtime_curtain && message.wParam as u16 == VK_SPACE => {
+            WM_KEYDOWN if self.curtain.active && message.wParam as u16 == VK_ESCAPE => {
+                if self.curtain.shutdown_countdown_started.is_some()
+                    || self.curtain.shutdown_pressed
+                {
+                    self.cancel_shutdown_countdown();
+                    self.update_timer_cadence();
+                    self.draw_bedtime_curtain(now());
+                }
+            }
+            WM_KEYDOWN if self.curtain.active && message.wParam as u16 == VK_SPACE => {
                 let is_repeat = (message.lParam & (1 << 30)) != 0;
                 let tick = now();
                 if !is_repeat
-                    && self.snooze_hold_started.is_none()
-                    && tick.saturating_sub(self.curtain_open_ticks) >= 3_000_000
+                    && self.curtain.snooze_hold_started.is_none()
+                    && curtain_interact_ready(self.curtain.opened_at, tick)
                 {
-                    self.snooze_hold_started = Some(tick);
+                    let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
+                        || self.curtain.shutdown_pressed;
+                    self.cancel_shutdown_countdown();
+                    self.curtain.snooze_hold_started = Some(tick);
                     self.update_timer_cadence();
+                    if had_shutdown {
+                        self.draw_bedtime_curtain(tick);
+                    }
                 }
             }
             WM_KEYUP
-                if self.bedtime_curtain
+                if self.curtain.active
                     && message.wParam as u16 == VK_SPACE
-                    && !self.snooze_hold_mouse =>
+                    && !self.curtain.snooze_hold_mouse =>
             {
                 self.cancel_snooze_hold();
                 self.update_timer_cadence();
@@ -1082,6 +1427,10 @@ mod tests {
             snooze_count: 0,
             hover: false,
             hold_step: 0,
+            shutdown_hover: false,
+            shutdown_pressed: false,
+            shutdown_remaining_secs: 0,
+            shutdown_step: 0,
         };
         let mut cache = OverlayFrameCache::default();
         let frame = |cache: &mut OverlayFrameCache, content, alpha| {
@@ -1096,6 +1445,16 @@ mod tests {
             ..content
         };
         assert_eq!(frame(&mut cache, hovered, 180), (true, true));
+        let shutdown_hovered = CurtainContent {
+            shutdown_hover: true,
+            ..content
+        };
+        assert_eq!(frame(&mut cache, shutdown_hovered, 180), (true, true));
+        let shutdown_pressed = CurtainContent {
+            shutdown_pressed: true,
+            ..shutdown_hovered
+        };
+        assert_eq!(frame(&mut cache, shutdown_pressed, 180), (true, true));
         assert_eq!(
             frame(&mut OverlayFrameCache::default(), hovered, 180),
             (true, true)
@@ -1119,32 +1478,142 @@ mod tests {
             })
         };
         let bedtime = bedtime_at(44, 58);
-        let content = CurtainContent::new(bedtime, 10, 0, false, 0.25);
+        let base_state = CurtainState {
+            snooze_hold_progress: 0.25,
+            ..CurtainState::default()
+        };
+        let content = CurtainContent::new(bedtime, 10, 0, &base_state, 0);
         assert_eq!(
             content,
-            CurtainContent::new(bedtime_at(44, 59), 10, 0, false, 0.2504)
+            CurtainContent::new(
+                bedtime_at(44, 59),
+                10,
+                0,
+                &CurtainState {
+                    snooze_hold_progress: 0.2504,
+                    ..base_state
+                },
+                0,
+            )
         );
-        let new_minute = CurtainContent::new(bedtime_at(45, 0), 10, 0, false, 0.25);
+        let new_minute = CurtainContent::new(bedtime_at(45, 0), 10, 0, &base_state, 0);
         assert_eq!(
             (content.overdue_minutes, new_minute.overdue_minutes),
             (14, 15)
         );
         assert_eq!(new_minute.clock, (23, 45));
-        assert_ne!(content, CurtainContent::new(bedtime, 20, 0, false, 0.25));
-        assert_ne!(content, CurtainContent::new(bedtime, 10, 1, false, 0.25));
-        assert_ne!(content, CurtainContent::new(bedtime, 10, 0, false, 0.251));
+        assert_ne!(
+            content,
+            CurtainContent::new(bedtime, 20, 0, &base_state, 0)
+        );
+        assert_ne!(
+            content,
+            CurtainContent::new(bedtime, 10, 1, &base_state, 0)
+        );
+        assert_ne!(
+            content,
+            CurtainContent::new(
+                bedtime,
+                10,
+                0,
+                &CurtainState {
+                    snooze_hold_progress: 0.251,
+                    ..base_state
+                },
+                0,
+            )
+        );
+        assert_ne!(
+            content,
+            CurtainContent::new(
+                bedtime,
+                10,
+                0,
+                &CurtainState {
+                    shutdown_hover: true,
+                    ..base_state
+                },
+                0,
+            )
+        );
+        assert_ne!(
+            content,
+            CurtainContent::new(
+                bedtime,
+                10,
+                0,
+                &CurtainState {
+                    shutdown_pressed: true,
+                    ..base_state
+                },
+                0,
+            )
+        );
+        assert_ne!(
+            content,
+            CurtainContent::new(
+                bedtime,
+                10,
+                0,
+                &CurtainState {
+                    shutdown_countdown_started: Some(1_000_000),
+                    ..base_state
+                },
+                1_300_000,
+            )
+        );
     }
 
     #[test]
     fn capsule_can_start_normal_rest_until_bedtime_snooze_expires() {
         let past = BedtimePhase::PastBedtime { overdue_secs: 15 };
         let deadline = 10_000_000;
-        assert!(bedtime_curtain_due(past, None, deadline - 1));
-        assert!(!bedtime_curtain_due(past, Some(deadline), deadline - 1));
-        assert!(bedtime_curtain_due(past, Some(deadline), deadline));
-        assert!(bedtime_curtain_due(past, Some(deadline), deadline + 1));
-        assert!(!bedtime_curtain_due(BedtimePhase::Daytime, None, deadline));
-        assert!(!bedtime_curtain_due(BedtimePhase::Off, None, deadline));
+        assert!(bedtime_curtain_due(past, None, None, deadline - 1));
+        assert!(!bedtime_curtain_due(
+            past,
+            Some(deadline),
+            None,
+            deadline - 1
+        ));
+        assert!(bedtime_curtain_due(past, Some(deadline), None, deadline));
+        assert!(bedtime_curtain_due(
+            past,
+            Some(deadline),
+            None,
+            deadline + 1
+        ));
+        assert!(!bedtime_curtain_due(
+            past,
+            None,
+            Some(deadline),
+            deadline - 1
+        ));
+        assert!(bedtime_curtain_due(past, None, Some(deadline), deadline));
+        assert!(!bedtime_curtain_due(
+            BedtimePhase::Daytime,
+            None,
+            None,
+            deadline
+        ));
+        assert!(!bedtime_curtain_due(
+            BedtimePhase::Off,
+            None,
+            None,
+            deadline
+        ));
+    }
+
+    #[test]
+    fn shutdown_grace_suppresses_curtain_and_nightfall_veil() {
+        let past = BedtimePhase::PastBedtime { overdue_secs: 900 };
+        assert!(veil_target_intensity(past, false, false) > 0.16);
+        assert_eq!(veil_target_intensity(past, true, false), 0.0);
+        assert_eq!(veil_target_intensity(past, false, true), 0.0);
+
+        let grace = Some(50_000_000);
+        assert!(in_shutdown_grace(grace, 49_999_999));
+        assert!(!in_shutdown_grace(grace, 50_000_000));
+        assert!(!in_shutdown_grace(None, 0));
     }
 
     #[test]
@@ -1231,7 +1700,10 @@ mod tests {
                 if dpi <= 1.5 {
                     assert_eq!(scale, dpi);
                 }
-                for rect in [viewport.close_button(), viewport.snooze_button()] {
+                let shutdown_rect = viewport.shutdown_button();
+                let snooze_rect = viewport.snooze_button();
+                assert!(shutdown_rect.X + shutdown_rect.Width < snooze_rect.X);
+                for rect in [viewport.close_button(), shutdown_rect, snooze_rect] {
                     let left = desktop.left as f32 + dx + scale * rect.X;
                     let top = desktop.top as f32 + dy + scale * rect.Y;
                     let right = left + scale * rect.Width;
@@ -1269,6 +1741,73 @@ mod tests {
         assert!(!snooze_confirmed(None, release + 5_000_000));
         assert!(!snooze_confirmed(Some(release), release + 5_000_000));
         assert!(snooze_confirmed(Some(release), release + 15_000_000));
+    }
+
+    #[test]
+    fn shutdown_countdown_ticks_three_seconds_and_respects_open_guard() {
+        let opened = 5_000_000;
+        assert!(!curtain_interact_ready(opened, opened + 2_999_999));
+        assert!(curtain_interact_ready(opened, opened + 3_000_000));
+
+        let start = 20_000_000;
+        assert_eq!(shutdown_countdown_state(None, start), None);
+        assert!(!shutdown_confirmed(None, start + 50_000_000));
+
+        let (secs0, ratio0) = shutdown_countdown_state(Some(start), start).unwrap();
+        assert_eq!(secs0, 3);
+        assert!((ratio0 - 1.0).abs() < 1e-5);
+
+        let (secs1, _) = shutdown_countdown_state(Some(start), start + 10_000_000).unwrap();
+        assert_eq!(secs1, 2);
+
+        let (secs2, _) = shutdown_countdown_state(Some(start), start + 20_000_000).unwrap();
+        assert_eq!(secs2, 1);
+
+        assert!(!shutdown_confirmed(Some(start), start + 29_999_999));
+        assert!(shutdown_confirmed(Some(start), start + 30_000_000));
+    }
+
+    #[test]
+    fn bedtime_curtain_renders_shutdown_idle_and_countdown_cleanly() {
+        let _gdiplus = crate::native::gdi::GdiPlus::start().unwrap();
+        let desktop = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let viewport = OverlayViewport::new(desktop, desktop, 1.0);
+        let surface = Surface::new(800, 600, 1.0);
+        surface.set_transform(viewport.transform());
+        let overlay = Overlay {
+            surface,
+            viewport,
+            frame: OverlayFrameCache::default(),
+        };
+        let idle = CurtainContent {
+            clock: (23, 15),
+            overdue_minutes: 15,
+            score: 40,
+            snooze_count: 0,
+            hover: false,
+            hold_step: 0,
+            shutdown_hover: true,
+            shutdown_pressed: false,
+            shutdown_remaining_secs: 0,
+            shutdown_step: 0,
+        };
+        App::paint_bedtime_curtain(&overlay, idle);
+        let pressed = CurtainContent {
+            shutdown_pressed: true,
+            ..idle
+        };
+        App::paint_bedtime_curtain(&overlay, pressed);
+        let countdown = CurtainContent {
+            shutdown_remaining_secs: 2,
+            shutdown_step: 667,
+            ..idle
+        };
+        App::paint_bedtime_curtain(&overlay, countdown);
     }
 
     #[test]

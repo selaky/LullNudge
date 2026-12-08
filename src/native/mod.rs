@@ -8,7 +8,7 @@ use self::{
     gdi::{GdiPlus, Surface},
     geometry::{Dock, monitor_at},
     menu::{BackgroundError, BedtimeSegment, MenuAction, MenuModel},
-    overlay::{Overlay, OverlayFadeOut},
+    overlay::{CurtainState, Overlay, OverlayFadeOut},
 };
 use crate::{
     anim::{
@@ -116,6 +116,18 @@ pub(super) fn show_update_error(error: &str) {
     }
 }
 
+pub(super) fn show_shutdown_error(error: &str) {
+    let message = format!("{error}\n\n可手动通过开始菜单关机，或按住延后继续使用。");
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(message).as_ptr(),
+            w!("LullNudge — 关机失败"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
+
 struct App {
     monitor: HWND,
     aura: HWND,
@@ -145,16 +157,11 @@ struct App {
     bedtime: BedtimeSnapshot,
     bedtime_night_id: Option<i64>,
     bedtime_prev_stage: u8,
-    bedtime_curtain: bool,
     bedtime_snooze_until: Option<u64>,
     bedtime_snooze_duration: u64,
     bedtime_snooze_count: u32,
     bedtime_startup_grace_until: Option<u64>,
-    curtain_open_ticks: u64,
-    snooze_hold_started: Option<u64>,
-    snooze_hold_mouse: bool,
-    snooze_hold_progress: f32,
-    snooze_hover: bool,
+    curtain: CurtainState,
     veil_shown: bool,
     veil_alpha: f32,
     veil_presented_alpha: u8,
@@ -250,14 +257,13 @@ impl App {
     }
 
     fn update_timer_cadence(&mut self) {
+        let tick_now = now();
         let overlay_animating = if self.overlay_active() {
-            self.overlay_alpha < 1.0
-                || self.snooze_hold_started.is_some()
-                || self.snooze_hold_progress > 0.001
+            self.overlay_alpha < 1.0 || self.curtain.is_animating()
         } else {
-            self.overlay_fade_out.is_some() || self.veil_animating()
+            self.overlay_fade_out.is_some() || self.veil_animating(tick_now)
         };
-        let high = if self.bedtime_curtain {
+        let high = if self.curtain.active {
             overlay_animating
         } else if self.rest.is_some() {
             // Smooth ring + fade-in
@@ -267,7 +273,7 @@ impl App {
                 self.worked(),
                 self.hovered,
                 overlay_animating,
-                self.bedtime_visual(now()),
+                self.bedtime_visual(tick_now),
             )
         };
         self.set_timer_rate(high);
@@ -282,7 +288,7 @@ impl App {
             .clamp(0.001, 0.12);
         self.last_frame_tick = tick_now;
 
-        if tick_now >= self.next_update_check {
+        if !self.curtain.in_shutdown_grace(tick_now) && tick_now >= self.next_update_check {
             self.next_update_check = tick_now + updater::PERIODIC_CHECK_INTERVAL_TICKS;
             self.updater.check(false);
         }
@@ -332,8 +338,8 @@ impl App {
         self.previous_work = worked;
         self.render_work_frame(dt);
         self.update_timer_cadence();
-        // The fading window may have been hidden by tick_overlay above.
-        if self.overlay_fade_out.is_none() && !self.background_errors.is_empty() {
+        // The fading window or shutdown grace may have just ended.
+        if !self.dialogs_deferred(tick_now) && !self.background_errors.is_empty() {
             return self.drain_background_completions();
         }
         true
@@ -632,16 +638,11 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             bedtime,
             bedtime_night_id: Some(bedtime.night_id),
             bedtime_prev_stage,
-            bedtime_curtain: false,
             bedtime_snooze_until: None,
             bedtime_snooze_duration: FIRST_SNOOZE_SECS,
             bedtime_snooze_count: 0,
             bedtime_startup_grace_until,
-            curtain_open_ticks: 0,
-            snooze_hold_started: None,
-            snooze_hold_mouse: false,
-            snooze_hold_progress: 0.0,
-            snooze_hover: false,
+            curtain: CurtainState::default(),
             veil_shown: false,
             veil_alpha: 0.0,
             veil_presented_alpha: 0,

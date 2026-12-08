@@ -6,6 +6,7 @@ mod autostart;
 mod bedtime;
 mod model;
 mod native;
+mod power;
 mod updater;
 
 fn main() {

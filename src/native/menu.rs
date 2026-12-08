@@ -46,9 +46,10 @@ pub(super) enum BackgroundError {
 fn next_background_error(
     overlay_active: bool,
     overlay_fading_out: bool,
+    shutdown_grace: bool,
     pending: &mut VecDeque<BackgroundError>,
 ) -> Option<BackgroundError> {
-    if overlay_active || overlay_fading_out {
+    if overlay_active || overlay_fading_out || shutdown_grace {
         return None;
     }
     pending.pop_front()
@@ -469,6 +470,7 @@ impl App {
             match next_background_error(
                 self.overlay_active(),
                 self.overlay_fade_out.is_some(),
+                self.curtain.in_shutdown_grace(now()),
                 &mut self.background_errors,
             ) {
                 Some(BackgroundError::Autostart(err)) => report_error(&err),
@@ -1084,7 +1086,7 @@ impl App {
         self.bedtime_config = config;
         let tick_now = now();
         self.update_bedtime(tick_now, false);
-        self.update_veil(0.0);
+        self.update_veil(tick_now, 0.0);
         self.render_work_frame(0.0);
         self.update_timer_cadence();
         if self.popup.is_some() {
@@ -1316,17 +1318,18 @@ mod tests {
             BackgroundError::Autostart("autostart error".into()),
             BackgroundError::Update("update error".into()),
         ]);
-        assert!(next_background_error(true, false, &mut pending).is_none());
-        assert!(next_background_error(false, true, &mut pending).is_none());
+        assert!(next_background_error(true, false, false, &mut pending).is_none());
+        assert!(next_background_error(false, true, false, &mut pending).is_none());
+        assert!(next_background_error(false, false, true, &mut pending).is_none());
         assert!(matches!(
-            next_background_error(false, false, &mut pending),
+            next_background_error(false, false, false, &mut pending),
             Some(BackgroundError::Autostart(err)) if err == "autostart error"
         ));
         assert!(matches!(
-            next_background_error(false, false, &mut pending),
+            next_background_error(false, false, false, &mut pending),
             Some(BackgroundError::Update(err)) if err == "update error"
         ));
-        assert!(next_background_error(false, false, &mut pending).is_none());
+        assert!(next_background_error(false, false, false, &mut pending).is_none());
     }
 
     #[test]

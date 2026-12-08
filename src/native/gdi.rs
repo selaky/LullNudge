@@ -545,6 +545,28 @@ impl Surface {
         }
     }
 
+    /// Draws a crisp anti-aliased vector power symbol centered at `(cx, cy)`.
+    pub(super) fn draw_power_icon(&self, cx: f32, cy: f32, radius: f32, color: u32, stroke: f32) {
+        self.draw_arc(
+            cx - radius,
+            cy - radius,
+            radius * 2.0,
+            radius * 2.0,
+            -52.0,
+            284.0,
+            color,
+            stroke,
+        );
+        self.line(
+            cx,
+            cy - radius * 1.2,
+            cx,
+            cy - radius * 0.1,
+            color,
+            stroke,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn text_aligned(
         &self,
@@ -844,6 +866,7 @@ mod tests {
                 3.0,
             );
             surface.draw_crescent_moon(110.0, 120.0, 22.0);
+            surface.draw_power_icon(110.0, 160.0, 5.5, 0xffffffff, 1.55);
             surface.line(12.0, 140.0, 18.0, 146.0, 0xff72d8ff, 1.6);
             surface.text_aligned(
                 "18:42",

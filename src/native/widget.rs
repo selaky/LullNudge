@@ -860,9 +860,15 @@ impl App {
         // Row 3: Cycle dots + next rest (or bedtime/snooze summary) + score
         match self.bedtime.phase {
             BedtimePhase::PastBedtime { .. } => {
-                let rem = self.snooze_remaining_secs(now());
+                let tick_now = now();
+                let label = if self.curtain.in_shutdown_grace(tick_now) {
+                    "正在关机".to_owned()
+                } else {
+                    let rem = self.snooze_remaining_secs(tick_now);
+                    format!("剩 {:02}:{:02}", rem / 60, rem % 60)
+                };
                 surface.text_aligned(
-                    &format!("剩 {:02}:{:02}", rem / 60, rem % 60),
+                    &label,
                     "Microsoft YaHei UI",
                     11.0,
                     false,
