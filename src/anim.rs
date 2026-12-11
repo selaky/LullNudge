@@ -448,7 +448,6 @@ impl Animator {
         self.peek_along = 0.0;
     }
 
-    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
     pub fn set_away(&mut self, away: bool) {
         if away && self.presence != PresenceVisual::Away {
             self.clear_work_effects();
@@ -462,7 +461,6 @@ impl Animator {
     }
 
     /// Start or restart the cue while the capsule is away.
-    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
     pub fn trigger_idle_nudge(&mut self, mode: EffectiveMode) {
         if self.presence == PresenceVisual::Away {
             self.idle_nudge = Some(IdleNudge { age: 0.0, mode });
@@ -470,7 +468,6 @@ impl Animator {
     }
 
     /// After resetting the work timer, sweep back to the fresh-session blue.
-    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
     pub fn trigger_return_shimmer(&mut self) {
         self.clear_work_effects();
         self.transition_to_tone(0);

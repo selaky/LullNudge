@@ -235,9 +235,9 @@ fn bedtime_curtain_due(
         && !in_shutdown_grace(shutdown_grace_until, tick_now)
 }
 
-fn veil_target_intensity(phase: BedtimePhase, overlay_active: bool, shutdown_grace: bool) -> f32 {
+fn veil_target_intensity(phase: BedtimePhase, suppress_veil: bool, shutdown_grace: bool) -> f32 {
     match phase {
-        BedtimePhase::PastBedtime { overdue_secs } if !overlay_active && !shutdown_grace => {
+        BedtimePhase::PastBedtime { overdue_secs } if !suppress_veil && !shutdown_grace => {
             veil_intensity(overdue_secs)
         }
         _ => 0.0,
@@ -471,7 +471,7 @@ impl App {
                 self.overlay_alpha = (self.overlay_alpha + dt / 0.24).min(1.0);
             }
             if tick_now.saturating_sub(*start) >= rest.duration * 10_000_000 {
-                self.finish_rest(true);
+                self.finish_rest(tick_now, true);
             } else {
                 self.draw_overlay();
                 self.update_timer_cadence();
@@ -485,7 +485,7 @@ impl App {
     fn veil_target(&self, tick_now: u64) -> f32 {
         veil_target_intensity(
             self.bedtime.phase,
-            self.overlay_active(),
+            self.overlay_active() || self.presence.is_away(),
             self.curtain.in_shutdown_grace(tick_now),
         )
     }
@@ -601,6 +601,10 @@ impl App {
     }
 
     pub(super) fn begin_rest(&mut self) {
+        let tick_now = now();
+        let rest = self.session.rest(self.worked());
+        self.hide_prompt();
+        self.presence.begin_rest();
         self.hide_menu();
         self.hovered = false;
         self.anim.clear_hover();
@@ -608,7 +612,7 @@ impl App {
         self.set_aura_visible(false);
         self.overlay_fade_out = None;
         self.overlay_alpha = 0.04;
-        self.rest = Some((self.session.rest(self.worked()), now()));
+        self.rest = Some((rest, tick_now));
         self.close_hover = false;
         self.prepare_overlay();
         unsafe {
@@ -619,14 +623,20 @@ impl App {
         self.update_timer_cadence();
     }
 
-    fn finish_rest(&mut self, natural: bool) {
+    fn finish_rest(&mut self, tick_now: u64, natural: bool) {
         let (rest, _) = self.rest.take().unwrap();
         self.session.finish(&rest);
         // Keep current rendered overlay surface briefly for a silky fade-out
         self.overlay_fade_out = Some(OverlayFadeOut {
             alpha: self.overlay_alpha.max(0.05),
         });
-        self.reset();
+        let signal = self.sample_presence_signal(tick_now);
+        self.presence.finish_rest(signal);
+        self.last_presence_sample = tick_now;
+        self.previous_work = 0;
+        self.anim.reset();
+        self.anim.set_away(self.presence.is_away());
+        self.render_work_frame(0.0);
         if natural {
             self.refresh_audio_state(true);
             if self.effective_mode() == EffectiveMode::Sound {
@@ -638,6 +648,7 @@ impl App {
 
     pub(super) fn try_begin_bedtime_curtain(&mut self, tick_now: u64, play_sound: bool) -> bool {
         if self.overlay_active()
+            || self.presence.is_away()
             || !bedtime_curtain_due(
                 self.bedtime.phase,
                 self.bedtime_snooze_until,
@@ -647,6 +658,7 @@ impl App {
         {
             return false;
         }
+        self.settle_return_for_bedtime(tick_now);
         self.hide_menu();
         self.hovered = false;
         self.anim.clear_hover();
@@ -1127,8 +1139,16 @@ impl App {
     }
 
     pub(super) fn update_bedtime(&mut self, tick_now: u64, allow_auto_trigger: bool) {
-        let snap = self.bedtime_config.evaluate(LocalClock::now());
-        self.bedtime = snap;
+        self.bedtime = self.bedtime_config.evaluate(LocalClock::now());
+        self.apply_bedtime(tick_now, allow_auto_trigger);
+    }
+
+    pub(super) fn apply_bedtime(&mut self, tick_now: u64, allow_auto_trigger: bool) {
+        if self.curtain.in_shutdown_grace(tick_now) {
+            self.sync_open_menu_bedtime();
+            return;
+        }
+        let snap = self.bedtime;
 
         // Reset nightly state when the local night cycle rolls over.
         if self.bedtime_night_id != Some(snap.night_id) {
@@ -1157,7 +1177,10 @@ impl App {
             }
         }
 
-        let can_play = allow_auto_trigger && !self.overlay_active() && self.popup.is_none();
+        let can_play = allow_auto_trigger
+            && !self.presence.is_away()
+            && !self.overlay_active()
+            && self.popup.is_none();
         if let Some((sound, milestone)) =
             bedtime_stage_cue(&mut self.bedtime_prev_stage, stage, can_play)
         {
@@ -1244,7 +1267,9 @@ impl App {
 
     pub(super) fn overlay_event(&mut self, message: &MSG) {
         match message.message {
-            _ if rest_close_requested(message, self.rest.is_some()) => self.finish_rest(false),
+            _ if rest_close_requested(message, self.rest.is_some()) => {
+                self.finish_rest(now(), false)
+            }
             WM_LBUTTONDOWN if self.curtain.active && self.shutdown_hit(message.pt) => {
                 let tick = now();
                 if self.curtain.shutdown_countdown_started.is_some() {
@@ -1326,7 +1351,7 @@ impl App {
                 }
             }
             WM_LBUTTONUP if self.rest.is_some() && self.close_hit(message.pt) => {
-                self.finish_rest(false);
+                self.finish_rest(now(), false);
             }
             WM_MOUSEMOVE if self.curtain.active => {
                 let snooze_hover = self.snooze_hit(message.pt);

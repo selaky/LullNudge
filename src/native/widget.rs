@@ -245,7 +245,11 @@ impl App {
             self.set_aura_visible(false);
         }
 
-        if !self.overlay_active() && self.popup.is_none() && frame.hover_t > 0.01 {
+        if !self.prompt_shown
+            && !self.overlay_active()
+            && self.popup.is_none()
+            && frame.hover_t > 0.01
+        {
             self.set_hud_visible(true);
             self.draw_hud(&frame);
         } else {
@@ -820,6 +824,7 @@ impl App {
                 }
             }
             BedtimePhase::LastCall { .. } => "即将就寝".to_owned(),
+            _ if self.presence.is_away() => "暂离暂停".to_owned(),
             BedtimePhase::WindDown { remaining_secs } if frame.phase == WorkPhase::Work => {
                 let mins = remaining_secs.div_ceil(60);
                 format!("距就寝 {mins} 分")
@@ -946,38 +951,41 @@ impl App {
 
         // Compute smooth slide-in screen coordinates beside the capsule
         let slide = ((1.0 - frame.hover_t) * 6.0 * self.scale).round() as i32;
+        let point = self.card_position(surface, HUD_PAD, slide);
+        let alpha = (frame.hover_t * 255.0).round().clamp(0.0, 255.0) as u8;
+        surface.present_alpha(self.hud, point.x, point.y, alpha);
+    }
+
+    pub(super) fn card_position(&self, surface: &Surface, pad: f32, slide: i32) -> POINT {
         let gap = (8.0 * self.scale).round() as i32;
-        let pad_px = (HUD_PAD * self.scale).round() as i32;
+        let pad_px = (pad * self.scale).round() as i32;
         let cap_cx = self.position.x + self.capsule.width / 2;
         let cap_cy = self.position.y + self.capsule.height / 2;
 
-        let (mut hx, mut hy) = match self.dock.edge {
+        let (x, y) = match self.dock.edge {
             Edge::Right => (
-                self.position.x - gap - self.hud_surface.width + pad_px + slide,
-                cap_cy - self.hud_surface.height / 2,
+                self.position.x - gap - surface.width + pad_px + slide,
+                cap_cy - surface.height / 2,
             ),
             Edge::Left => (
                 self.position.x + self.capsule.width + gap - pad_px - slide,
-                cap_cy - self.hud_surface.height / 2,
+                cap_cy - surface.height / 2,
             ),
             Edge::Top => (
-                cap_cx - self.hud_surface.width / 2,
+                cap_cx - surface.width / 2,
                 self.position.y + self.capsule.height + gap - pad_px - slide,
             ),
             Edge::Bottom => (
-                cap_cx - self.hud_surface.width / 2,
-                self.position.y - gap - self.hud_surface.height + pad_px + slide,
+                cap_cx - surface.width / 2,
+                self.position.y - gap - surface.height + pad_px + slide,
             ),
         };
-        hx = hx
-            .min(self.work_area.right - self.hud_surface.width + pad_px)
-            .max(self.work_area.left - pad_px);
-        hy = hy
-            .min(self.work_area.bottom - self.hud_surface.height + pad_px)
-            .max(self.work_area.top - pad_px);
-
-        let alpha = (frame.hover_t * 255.0).round().clamp(0.0, 255.0) as u8;
-        surface.present_alpha(self.hud, hx, hy, alpha);
+        POINT {
+            x: x.min(self.work_area.right - surface.width + pad_px)
+                .max(self.work_area.left - pad_px),
+            y: y.min(self.work_area.bottom - surface.height + pad_px)
+                .max(self.work_area.top - pad_px),
+        }
     }
 
     fn snap(&mut self) -> Result<(), String> {
@@ -997,6 +1005,19 @@ impl App {
         self.anim.clear_patrol();
         self.layout();
         self.dock.save()
+    }
+
+    pub(super) fn cancel_drag(&mut self) {
+        self.right_down = false;
+        let moved = self.drag.take().is_some_and(|drag| drag.moved);
+        unsafe {
+            if GetCapture() == self.monitor {
+                ReleaseCapture();
+            }
+        }
+        if moved || self.pending_layout {
+            self.layout();
+        }
     }
 
     pub(super) fn widget_event(&mut self, message: &MSG) -> Result<(), String> {

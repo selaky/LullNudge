@@ -2,6 +2,7 @@ mod gdi;
 mod geometry;
 mod menu;
 mod overlay;
+mod prompt;
 mod widget;
 
 use self::{
@@ -9,6 +10,7 @@ use self::{
     geometry::{Dock, monitor_at},
     menu::{BackgroundError, BedtimeSegment, MenuAction, MenuModel},
     overlay::{CurtainState, Overlay, OverlayFadeOut},
+    prompt::PromptButton,
 };
 use crate::{
     anim::{
@@ -19,6 +21,10 @@ use crate::{
     autostart,
     bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
     model::{BONUS, LIMIT, Rest, Session, WORK},
+    presence::{
+        self, AwayMode, DisplayPowerGuard, PresenceEvent, PresenceSignal, PresenceState,
+        PresenceTracker, SessionNotificationGuard,
+    },
     updater,
 };
 use std::{
@@ -55,6 +61,36 @@ const BLUR: u32 = WM_APP + 3;
 const CANCEL_DRAG: u32 = WM_APP + 4;
 const AUTOSTART_COMPLETED: u32 = WM_APP + 5;
 const UPDATE_COMPLETED: u32 = WM_APP + 6;
+const SESSION_CHANGE: u32 = WM_APP + 7;
+const DISPLAY_POWER: u32 = WM_APP + 8;
+const PRESENCE_SAMPLE_MS: u32 = 500;
+const PRESENCE_SAMPLE_TICKS: u64 = PRESENCE_SAMPLE_MS as u64 * 10_000;
+const WORK_MILESTONES: [(usize, SoundCue, u64); 5] = [
+    (MILESTONE_GOLDEN_ENTER, SoundCue::GoldenEnter, WORK - BONUS),
+    (MILESTONE_OPTIMAL, SoundCue::OptimalRest, WORK),
+    (
+        MILESTONE_GOLDEN_LAST_MIN,
+        SoundCue::GoldenLastMin,
+        GOLDEN_FINALE_START,
+    ),
+    (
+        MILESTONE_GOLDEN_LAST_30S,
+        SoundCue::GoldenLast30s,
+        GOLDEN_FINAL_30_START,
+    ),
+    (MILESTONE_OVERDUE, SoundCue::Overdue, LIMIT),
+];
+
+fn crossed_work_milestones(
+    prior: u64,
+    worked: u64,
+) -> impl DoubleEndedIterator<Item = (usize, SoundCue)> {
+    WORK_MILESTONES
+        .into_iter()
+        .filter_map(move |(index, cue, threshold)| {
+            (prior < threshold && threshold <= worked).then_some((index, cue))
+        })
+}
 
 struct Drag {
     start: POINT,
@@ -133,12 +169,14 @@ struct App {
     aura: HWND,
     veil: HWND,
     hud: HWND,
+    prompt: HWND,
     overlay: HWND,
     menu: HWND,
     capsule: Surface,
     aura_surface: Surface,
     veil_surface: Option<Surface>,
     hud_surface: Surface,
+    prompt_surface: Option<Surface>,
     shade: Option<Overlay>,
     popup: Option<Surface>,
     home_position: POINT,
@@ -167,13 +205,22 @@ struct App {
     veil_presented_alpha: u8,
     overlay_alpha: f32,
     overlay_fade_out: Option<OverlayFadeOut>,
-    started: u64,
+    presence: PresenceTracker,
+    session_locked: bool,
+    display_off: bool,
+    last_presence_sample: u64,
+    last_fullscreen_sample: u64,
+    fullscreen_busy: bool,
     last_frame_tick: u64,
     previous_work: u64,
     close_hover: bool,
     hovered: bool,
     aura_shown: bool,
     hud_shown: bool,
+    prompt_shown: bool,
+    prompt_alpha: f32,
+    prompt_hovered: Option<PromptButton>,
+    prompt_pressed: Option<PromptButton>,
     high_fps: bool,
     menu_model: MenuModel,
     menu_last_activity: Option<u64>,
@@ -181,6 +228,7 @@ struct App {
     menu_keyboard_selection: bool,
     hover_segment: Option<ReminderMode>,
     hover_bedtime_seg: Option<BedtimeSegment>,
+    hover_away_seg: Option<AwayMode>,
     autostart: autostart::Worker,
     updater: updater::Worker,
     background_errors: VecDeque<BackgroundError>,
@@ -242,16 +290,19 @@ impl App {
         self.layout_widget(rect);
         self.layout_overlay();
         self.render_work_frame(0.0);
+        self.layout_prompt(now());
     }
 
     fn worked(&self) -> u64 {
-        now().saturating_sub(self.started) / 10_000_000
+        self.presence.worked_secs(now())
     }
 
     fn reset(&mut self) {
-        self.started = now();
+        self.presence.reset_work(now());
+        self.hide_prompt();
         self.previous_work = 0;
         self.anim.reset();
+        self.anim.set_away(self.presence.is_away());
         self.render_work_frame(0.0);
         self.update_timer_cadence();
     }
@@ -263,7 +314,9 @@ impl App {
         } else {
             self.overlay_fade_out.is_some() || self.veil_animating(tick_now)
         };
-        let high = if self.curtain.active {
+        let high = if self.prompt_shown {
+            true
+        } else if self.curtain.active {
             overlay_animating
         } else if self.rest.is_some() {
             // Smooth ring + fade-in
@@ -279,7 +332,96 @@ impl App {
         self.set_timer_rate(high);
     }
 
-    fn tick(&mut self) -> bool {
+    fn sample_presence_signal(&mut self, tick_now: u64) -> PresenceSignal {
+        if tick_now.saturating_sub(self.last_fullscreen_sample) >= PRESENCE_SAMPLE_TICKS {
+            self.last_fullscreen_sample = tick_now;
+            self.fullscreen_busy = presence::is_fullscreen_busy();
+        }
+        PresenceSignal {
+            now_ticks: tick_now,
+            uptime_ms: presence::uptime_ms(),
+            idle_secs: presence::idle_seconds(),
+            session_locked: self.session_locked,
+            display_off: self.display_off,
+            fullscreen_busy: self.fullscreen_busy,
+        }
+    }
+
+    fn update_presence(&mut self, tick_now: u64) {
+        self.last_presence_sample = tick_now;
+        let signal = self.sample_presence_signal(tick_now);
+        let event = self.presence.update(signal);
+        self.anim.set_away(self.presence.is_away());
+        match event {
+            Some(PresenceEvent::IdleNudge { .. }) => {
+                if !self.curtain.in_shutdown_grace(tick_now) {
+                    self.refresh_audio_state(true);
+                    let mode = self.effective_mode();
+                    if mode == EffectiveMode::Sound {
+                        self.sound.play(SoundCue::IdleNudge);
+                    }
+                    self.anim.trigger_idle_nudge(mode);
+                }
+            }
+            Some(PresenceEvent::SilentReset { reset_cycle, .. }) => {
+                if reset_cycle {
+                    self.session.cycle = 0;
+                }
+                self.previous_work = 0;
+                self.anim.reset();
+                if !self.bedtime.phase.is_past() && !self.curtain.in_shutdown_grace(tick_now) {
+                    self.anim.trigger_return_shimmer();
+                }
+            }
+            Some(PresenceEvent::StartedAfterRest) => {
+                self.previous_work = 0;
+                self.anim.reset();
+            }
+            Some(PresenceEvent::Resumed) => self.previous_work = self.worked(),
+            Some(PresenceEvent::ReturnPromptOpened) => {
+                self.previous_work = 0;
+                // Bedtime gets first chance to settle the return before showing the card.
+            }
+            Some(
+                PresenceEvent::PromptTimedOut { reset_cycle }
+                | PresenceEvent::PromptInterrupted { reset_cycle },
+            ) => {
+                if reset_cycle {
+                    self.session.cycle = 0;
+                }
+                self.hide_prompt();
+                self.previous_work = self.worked();
+            }
+            None => (),
+        }
+    }
+
+    fn work_milestones_allowed(&self) -> bool {
+        !self.presence.is_away()
+            && !matches!(
+                self.bedtime.phase,
+                BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
+            )
+    }
+
+    fn trigger_work_milestone(&mut self, index: usize, cue: SoundCue) {
+        self.refresh_audio_state(true);
+        let mode = self.effective_mode();
+        if mode == EffectiveMode::Sound {
+            self.sound.play(cue);
+        }
+        self.anim.trigger_milestone(index, mode);
+    }
+
+    fn tick(&mut self, force_presence_sample: bool) -> bool {
+        let sample_tick = now();
+        self.bedtime = self.bedtime_config.evaluate(LocalClock::now());
+        if force_presence_sample
+            || sample_tick.saturating_sub(self.last_presence_sample) >= PRESENCE_SAMPLE_TICKS
+            || self.presence.state() == PresenceState::PendingReturn
+        {
+            self.update_presence(sample_tick);
+        }
         if !self.drain_background_completions() {
             return false;
         }
@@ -293,7 +435,18 @@ impl App {
             self.updater.check(false);
         }
 
-        self.update_bedtime(tick_now, true);
+        self.apply_bedtime(tick_now, true);
+
+        if self.curtain.active {
+            self.settle_return_for_bedtime(tick_now);
+        } else if self.prompt_shown {
+            self.prompt_alpha = (self.prompt_alpha + dt / 0.18).min(1.0);
+            self.draw_prompt(tick_now);
+        } else if !self.curtain.in_shutdown_grace(tick_now)
+            && self.presence.state() == PresenceState::PendingReturn
+        {
+            self.show_prompt(tick_now);
+        }
 
         if self.tick_overlay(tick_now, dt) {
             return true;
@@ -305,34 +458,9 @@ impl App {
             self.draw_menu();
         }
         let worked = self.worked();
-        let suppress_work_milestones = matches!(
-            self.bedtime.phase,
-            BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
-        );
-        if !suppress_work_milestones {
-            for (index, cue, threshold) in [
-                (MILESTONE_GOLDEN_ENTER, SoundCue::GoldenEnter, WORK - BONUS),
-                (MILESTONE_OPTIMAL, SoundCue::OptimalRest, WORK),
-                (
-                    MILESTONE_GOLDEN_LAST_MIN,
-                    SoundCue::GoldenLastMin,
-                    GOLDEN_FINALE_START,
-                ),
-                (
-                    MILESTONE_GOLDEN_LAST_30S,
-                    SoundCue::GoldenLast30s,
-                    GOLDEN_FINAL_30_START,
-                ),
-                (MILESTONE_OVERDUE, SoundCue::Overdue, LIMIT),
-            ] {
-                if self.previous_work < threshold && worked >= threshold {
-                    self.refresh_audio_state(true);
-                    let mode = self.effective_mode();
-                    if mode == EffectiveMode::Sound {
-                        self.sound.play(cue);
-                    }
-                    self.anim.trigger_milestone(index, mode);
-                }
+        if self.work_milestones_allowed() {
+            for (index, cue) in crossed_work_milestones(self.previous_work, worked) {
+                self.trigger_work_milestone(index, cue);
             }
         }
         self.previous_work = worked;
@@ -356,8 +484,29 @@ impl App {
             self.overlay_event(message);
             return Ok(true);
         }
+        if window == self.prompt {
+            self.prompt_event(message);
+            return Ok(true);
+        }
         match message.message {
-            WM_TIMER if window == self.monitor => return Ok(self.tick()),
+            WM_TIMER if window == self.monitor => return Ok(self.tick(false)),
+            SESSION_CHANGE if window == self.monitor => match message.wParam as u32 {
+                WTS_SESSION_LOCK => {
+                    self.session_locked = true;
+                    self.hide_menu();
+                    self.cancel_drag();
+                    return Ok(self.tick(true));
+                }
+                WTS_SESSION_UNLOCK => {
+                    self.session_locked = false;
+                    return Ok(self.tick(true));
+                }
+                _ => (),
+            },
+            DISPLAY_POWER if window == self.monitor => {
+                self.display_off = message.wParam != 0;
+                return Ok(self.tick(true));
+            }
             AUTOSTART_COMPLETED | UPDATE_COMPLETED if window == self.monitor => {
                 return Ok(self.drain_background_completions());
             }
@@ -395,8 +544,24 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
-                PostMessageW(window, CANCEL_DRAG, 0, 0);
+                PostMessageW(window, CANCEL_DRAG, message as usize, 0);
                 0
+            }
+            WM_MOUSEACTIVATE
+                if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 =>
+            {
+                MA_NOACTIVATE as isize
+            }
+            WM_WTSSESSION_CHANGE => {
+                PostMessageW(window, SESSION_CHANGE, wparam, 0);
+                0
+            }
+            WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE as usize => {
+                // Windows owns the payload; copy the display state before returning.
+                if let Some(off) = presence::parse_display_state_lparam(lparam) {
+                    PostMessageW(window, DISPLAY_POWER, off as usize, 0);
+                }
+                1
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
                 PostMessageW(window, LAYOUT, 0, 0);
@@ -489,18 +654,16 @@ impl WindowClass {
         title: *const u16,
         owner: HWND,
         tool: bool,
-        click_through: bool,
+        interaction_style: u32,
     ) -> Result<Window, String> {
-        let mut style = WS_EX_LAYERED
+        let style = WS_EX_LAYERED
             | WS_EX_TOPMOST
+            | interaction_style
             | if tool {
                 WS_EX_TOOLWINDOW
             } else {
                 WS_EX_APPWINDOW
             };
-        if click_through {
-            style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-        }
         let window = unsafe {
             CreateWindowExW(
                 style,
@@ -581,16 +744,25 @@ fn run_session() -> Result<Option<PathBuf>, String> {
         let _gdiplus = GdiPlus::start()?;
         let class = WindowClass::register()?;
         // Debug builds expose a taskbar window so desktop automation can inspect the narrow capsule.
-        let monitor = class.window(w!("LullNudge"), null_mut(), !cfg!(debug_assertions), false)?;
-        let aura = class.window(w!("LullNudge — 光效"), null_mut(), true, true)?;
-        let veil = class.window(w!("LullNudge — 夜幕"), null_mut(), true, true)?;
-        let hud = class.window(w!("LullNudge — 状态"), monitor.0, true, true)?;
-        let overlay = class.window(w!("LullNudge — 休息"), monitor.0, false, false)?;
+        let monitor = class.window(w!("LullNudge"), null_mut(), !cfg!(debug_assertions), 0)?;
+        let _session_notifications = SessionNotificationGuard::register(monitor.0).ok();
+        let _display_power = DisplayPowerGuard::register(monitor.0).ok();
+        let click_through = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let aura = class.window(w!("LullNudge — 光效"), null_mut(), true, click_through)?;
+        let veil = class.window(w!("LullNudge — 夜幕"), null_mut(), true, click_through)?;
+        let hud = class.window(w!("LullNudge — 状态"), monitor.0, true, click_through)?;
+        let prompt = class.window(
+            w!("LullNudge — 归来确认"),
+            monitor.0,
+            true,
+            WS_EX_NOACTIVATE,
+        )?;
+        let overlay = class.window(w!("LullNudge — 休息"), monitor.0, false, 0)?;
         let menu = class.window(
             w!("LullNudge — 菜单"),
             monitor.0,
             !cfg!(debug_assertions),
-            false,
+            0,
         )?;
         let sound = SoundPlayer::spawn();
         let tick = now();
@@ -614,12 +786,14 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             aura: aura.0,
             veil: veil.0,
             hud: hud.0,
+            prompt: prompt.0,
             overlay: overlay.0,
             menu: menu.0,
             capsule: Surface::try_new(14, 160, 1.0)?,
             aura_surface: Surface::try_new(1, 1, 1.0)?,
             veil_surface: None,
             hud_surface: Surface::try_new(1, 1, 1.0)?,
+            prompt_surface: None,
             shade: None,
             popup: None,
             home_position: POINT::default(),
@@ -648,13 +822,22 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             veil_presented_alpha: 0,
             overlay_alpha: 0.0,
             overlay_fade_out: None,
-            started: tick,
+            presence: PresenceTracker::new(AwayMode::load(), tick),
+            session_locked: false,
+            display_off: false,
+            last_presence_sample: tick,
+            last_fullscreen_sample: tick,
+            fullscreen_busy: presence::is_fullscreen_busy(),
             last_frame_tick: tick,
             previous_work: 0,
             close_hover: false,
             hovered: false,
             aura_shown: false,
             hud_shown: false,
+            prompt_shown: false,
+            prompt_alpha: 0.0,
+            prompt_hovered: None,
+            prompt_pressed: None,
             high_fps: false,
             menu_model: MenuModel::new(bedtime_config, bedtime),
             menu_last_activity: None,
@@ -662,6 +845,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             menu_keyboard_selection: false,
             hover_segment: None,
             hover_bedtime_seg: None,
+            hover_away_seg: None,
             autostart,
             updater,
             background_errors: VecDeque::new(),
@@ -673,10 +857,11 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             anim: Animator::new(),
             sound,
         };
+        app.update_presence(now());
         app.layout();
         app.autostart.refresh();
         ShowWindow(monitor.0, SW_SHOWNOACTIVATE);
-        if SetTimer(monitor.0, 1, 1000, None) == 0 {
+        if SetTimer(monitor.0, 1, PRESENCE_SAMPLE_MS, None) == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         app.update_timer_cadence();
@@ -709,15 +894,22 @@ fn run_session() -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::SystemServices::{
+        GUID_CONSOLE_DISPLAY_STATE, PowerMonitorDim, PowerMonitorOff, PowerMonitorOn,
+    };
+    use windows_sys::core::GUID;
+
+    static WINDOW_CLASS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn owned_windows_and_class_are_released_on_early_return() {
+        let _serial = WINDOW_CLASS_TEST.lock().unwrap();
         let mut owner_hwnd = null_mut();
         let mut child_hwnd = null_mut();
         let result = (|| -> Result<(), String> {
             let class = WindowClass::register()?;
-            let owner = class.window(w!("LullNudge"), null_mut(), true, false)?;
-            let child = class.window(w!("LullNudge"), owner.0, true, false)?;
+            let owner = class.window(w!("LullNudge"), null_mut(), true, 0)?;
+            let child = class.window(w!("LullNudge"), owner.0, true, 0)?;
             owner_hwnd = owner.0;
             child_hwnd = child.0;
             Err("early return".to_owned())
@@ -727,6 +919,103 @@ mod tests {
         assert_eq!(unsafe { IsWindow(owner_hwnd) }, 0);
         assert_eq!(unsafe { IsWindow(child_hwnd) }, 0);
         let _class = WindowClass::register().unwrap();
+    }
+
+    #[test]
+    fn return_card_delivers_clicks_without_activation() {
+        let _serial = WINDOW_CLASS_TEST.lock().unwrap();
+        let class = WindowClass::register().unwrap();
+        let owner = class.window(w!("LullNudge"), null_mut(), true, 0).unwrap();
+        let prompt = class
+            .window(w!("LullNudge — 归来确认"), owner.0, true, WS_EX_NOACTIVATE)
+            .unwrap();
+        let required = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        unsafe {
+            assert_eq!(GetWindow(prompt.0, GW_OWNER), owner.0);
+            let style = GetWindowLongW(prompt.0, GWL_EXSTYLE) as u32;
+            assert_eq!(style & (required | WS_EX_TRANSPARENT), required);
+            assert_eq!(
+                SendMessageW(prompt.0, WM_MOUSEACTIVATE, owner.0 as usize, 0),
+                MA_NOACTIVATE as isize
+            );
+        }
+    }
+
+    #[test]
+    fn window_proc_enqueues_session_and_copies_display_state() {
+        #[repr(C)]
+        struct DisplaySetting {
+            setting: GUID,
+            len: u32,
+            state: i32,
+        }
+        let _serial = WINDOW_CLASS_TEST.lock().unwrap();
+        let class = WindowClass::register().unwrap();
+        let owner = class.window(w!("LullNudge"), null_mut(), true, 0).unwrap();
+        let mut posted = MSG::default();
+        unsafe {
+            for action in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
+                SendMessageW(owner.0, WM_WTSSESSION_CHANGE, action as usize, 0);
+                assert_ne!(
+                    PeekMessageW(
+                        &mut posted,
+                        owner.0,
+                        SESSION_CHANGE,
+                        SESSION_CHANGE,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                assert_eq!((posted.wParam, posted.lParam), (action as usize, 0));
+            }
+            for (state, off) in [
+                (PowerMonitorOff, 1),
+                (PowerMonitorDim, 0),
+                (PowerMonitorOn, 0),
+            ] {
+                {
+                    let setting = DisplaySetting {
+                        setting: GUID_CONSOLE_DISPLAY_STATE,
+                        len: 4,
+                        state,
+                    };
+                    SendMessageW(
+                        owner.0,
+                        WM_POWERBROADCAST,
+                        PBT_POWERSETTINGCHANGE as usize,
+                        &raw const setting as isize,
+                    );
+                }
+                assert_ne!(
+                    PeekMessageW(
+                        &mut posted,
+                        owner.0,
+                        DISPLAY_POWER,
+                        DISPLAY_POWER,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                assert_eq!((posted.wParam, posted.lParam), (off, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn stayed_selects_only_the_highest_crossed_work_milestone() {
+        let highest = |prior, worked| {
+            crossed_work_milestones(prior, worked)
+                .next_back()
+                .map(|(index, _)| index)
+        };
+        assert_eq!(highest(0, WORK - BONUS - 1), None);
+        assert_eq!(highest(0, WORK), Some(MILESTONE_OPTIMAL));
+        assert_eq!(
+            highest(WORK, GOLDEN_FINAL_30_START),
+            Some(MILESTONE_GOLDEN_LAST_30S)
+        );
+        assert_eq!(highest(0, LIMIT), Some(MILESTONE_OVERDUE));
+        assert_eq!(highest(LIMIT, LIMIT + 1), None);
     }
 
     #[test]
