@@ -7,6 +7,8 @@ mod bedtime;
 mod model;
 mod native;
 mod power;
+#[allow(dead_code, reason = "The presence API is wired into the app in Stage 2")]
+mod presence;
 mod updater;
 
 fn main() {
