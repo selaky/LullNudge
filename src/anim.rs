@@ -19,6 +19,8 @@ pub const MILESTONE_BEDTIME_WINDDOWN: usize = 5;
 pub const MILESTONE_BEDTIME_LAST_CALL: usize = 6;
 pub const MILESTONE_BEDTIME_OVERDUE: usize = 7;
 
+const AWAY_TONE: usize = 5;
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum BedtimeVisual {
     #[default]
@@ -163,12 +165,22 @@ impl Palette {
         accent_text: Rgb::new(218, 156, 255),
     };
 
+    pub const AWAY: Self = Self {
+        top: Rgb::new(148, 170, 194),
+        mid: Rgb::new(108, 132, 160),
+        bottom: Rgb::new(68, 86, 112),
+        glow: Rgb::new(126, 152, 184),
+        meniscus: Rgb::new(208, 222, 238),
+        accent_text: Rgb::new(168, 188, 212),
+    };
+
     pub fn for_tone(index: usize) -> Self {
         match index {
             0 => Self::BLUE,
             1 => Self::GOLD,
             2 => Self::RED,
             3 => Self::TWILIGHT,
+            AWAY_TONE => Self::AWAY,
             _ => Self::MIDNIGHT,
         }
     }
@@ -283,6 +295,19 @@ struct ShimmerAnim {
     double_pass: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresenceVisual {
+    Present,
+    Away,
+    Returning,
+}
+
+#[derive(Clone, Copy)]
+struct IdleNudge {
+    age: f32,
+    mode: EffectiveMode,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VisualFrame {
     pub palette: Palette,
@@ -325,6 +350,8 @@ pub struct Animator {
     last_palette: Palette,
     palette_t: f32,
     last_tone: usize,
+    presence: PresenceVisual,
+    idle_nudge: Option<IdleNudge>,
     fuse_alpha: f32,
     fuse_ratio: f32,
     peek: Option<PeekAnim>,
@@ -368,6 +395,8 @@ impl Animator {
             last_palette: Palette::BLUE,
             palette_t: 1.0,
             last_tone: 0,
+            presence: PresenceVisual::Present,
+            idle_nudge: None,
             fuse_alpha: 0.0,
             fuse_ratio: 1.0,
             peek: None,
@@ -391,14 +420,16 @@ impl Animator {
     }
 
     pub fn reset(&mut self) {
-        let current = self.last_palette;
-        self.from_palette = current;
-        self.to_palette = Palette::BLUE;
-        self.palette_t = 0.0;
-        self.last_tone = 0;
+        self.transition_to_tone(0);
+        self.presence = PresenceVisual::Present;
         self.breath_phase = 0.0;
         self.last_worked_sec = 0;
         self.subsec_accum = 0.0;
+        self.clear_work_effects();
+    }
+
+    fn clear_work_effects(&mut self) {
+        self.idle_nudge = None;
         self.fuse_alpha = 0.0;
         self.fuse_ratio = 1.0;
         self.peek = None;
@@ -417,6 +448,36 @@ impl Animator {
         self.peek_along = 0.0;
     }
 
+    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
+    pub fn set_away(&mut self, away: bool) {
+        if away && self.presence != PresenceVisual::Away {
+            self.clear_work_effects();
+            self.transition_to_tone(AWAY_TONE);
+            self.presence = PresenceVisual::Away;
+        } else if !away && self.presence == PresenceVisual::Away {
+            self.clear_work_effects();
+            // The next work frame crossfades from the visible palette to its current phase.
+            self.presence = PresenceVisual::Present;
+        }
+    }
+
+    /// Start or restart the cue while the capsule is away.
+    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
+    pub fn trigger_idle_nudge(&mut self, mode: EffectiveMode) {
+        if self.presence == PresenceVisual::Away {
+            self.idle_nudge = Some(IdleNudge { age: 0.0, mode });
+        }
+    }
+
+    /// After resetting the work timer, sweep back to the fresh-session blue.
+    #[allow(dead_code, reason = "Called by the Stage 3 presence integration")]
+    pub fn trigger_return_shimmer(&mut self) {
+        self.clear_work_effects();
+        self.transition_to_tone(0);
+        self.presence = PresenceVisual::Returning;
+        self.start_shimmer(1.2, false);
+    }
+
     pub fn clear_hover(&mut self) {
         self.hover_t = 0.0;
     }
@@ -430,6 +491,9 @@ impl Animator {
     }
 
     pub fn trigger_milestone(&mut self, index: usize, mode: EffectiveMode) {
+        if self.presence != PresenceVisual::Present {
+            return;
+        }
         let silent = mode == EffectiveMode::SilentVisual;
         let boost = if silent { 1.35 } else { 0.92 };
         match index {
@@ -564,13 +628,21 @@ impl Animator {
         if hovered || overlay_animating {
             return true;
         }
+        if self.presence != PresenceVisual::Present {
+            return self.palette_t < 1.0
+                || self.hover_t > 0.001
+                || self.idle_nudge.is_some()
+                || self.shimmer.is_some()
+                || self.peek_inward > 0.05;
+        }
         if !matches!(bedtime, BedtimeVisual::None) {
             return true;
         }
         if WorkPhase::from_worked(worked) != WorkPhase::Work {
             return true;
         }
-        self.palette_t < 1.0
+        self.last_tone == AWAY_TONE
+            || self.palette_t < 1.0
             || self.hover_t > 0.001
             || self.fuse_alpha > 0.005
             || self.peek.is_some()
@@ -624,6 +696,10 @@ impl Animator {
     ) -> VisualFrame {
         let dt = dt.clamp(0.0, 0.12);
         self.clock += dt;
+        self.advance_hover(dt, hovered && !dragging);
+        if self.presence != PresenceVisual::Present {
+            return self.step_presence(dt, worked, hovered, cursor_near, dragging);
+        }
 
         // Track smooth sub-second progression so the shrinking golden fuse glides at 40 FPS
         if worked != self.last_worked_sec {
@@ -705,18 +781,12 @@ impl Animator {
             _ => phase.tone_index(),
         };
         if target_tone != self.last_tone {
-            self.from_palette = self.last_palette;
-            self.to_palette = Palette::for_tone(target_tone);
-            self.palette_t = 0.0;
-            self.last_tone = target_tone;
+            self.transition_to_tone(target_tone);
             if !bedtime_takeover && phase == WorkPhase::Overdue1 && self.peek.is_none() {
                 self.nudge_timer = 0.0;
             }
         }
-        if self.palette_t < 1.0 {
-            self.palette_t = (self.palette_t + dt / 1.35).min(1.0);
-        }
-        let base_palette = self.current_palette();
+        let base_palette = self.advance_palette(dt);
         let palette = if in_bedtime_fuse {
             base_palette.lerp(Palette::MIDNIGHT, smoothstep(finale_urgency))
         } else if in_golden_finale {
@@ -725,21 +795,6 @@ impl Animator {
             base_palette
         };
         self.last_palette = palette;
-
-        // Hover HUD smooth interpolation
-        let hover_target = if hovered && !dragging { 1.0 } else { 0.0 };
-        let hover_speed = if hover_target > self.hover_t {
-            1.0 / 0.17
-        } else {
-            1.0 / 0.15
-        };
-        if (self.hover_t - hover_target).abs() <= hover_speed * dt {
-            self.hover_t = hover_target;
-        } else if self.hover_t < hover_target {
-            self.hover_t += hover_speed * dt;
-        } else {
-            self.hover_t -= hover_speed * dt;
-        }
 
         // Base inward lean-out by phase.
         // Freeze position completely while actively hovered so the capsule never drifts out from under the cursor.
@@ -1016,24 +1071,7 @@ impl Animator {
         let (peek_inward, peek_along) = (self.peek_inward, self.peek_along);
 
         // Advance liquid shimmer
-        let shimmer = if let Some(mut s) = self.shimmer {
-            s.age += dt;
-            if s.age >= s.duration {
-                self.shimmer = None;
-                None
-            } else {
-                let raw = s.age / s.duration;
-                let pos = if s.double_pass {
-                    (raw * 2.0) % 1.0
-                } else {
-                    raw
-                };
-                self.shimmer = Some(s);
-                Some(ease_in_out_cubic(pos))
-            }
-        } else {
-            None
-        };
+        let shimmer = self.advance_shimmer(dt);
 
         // Advance ripples
         for ripple in &mut self.ripples {
@@ -1212,9 +1250,143 @@ impl Animator {
         }
     }
 
-    fn current_palette(&self) -> Palette {
-        self.from_palette
-            .lerp(self.to_palette, smoothstep(self.palette_t))
+    fn step_presence(
+        &mut self,
+        dt: f32,
+        worked: u64,
+        hovered: bool,
+        cursor_near: bool,
+        dragging: bool,
+    ) -> VisualFrame {
+        let mut palette = self.advance_palette(dt);
+        let mut shimmer = self.advance_shimmer(dt);
+        let mut glow = 0.0;
+        let mut peek_target = 0.0;
+        let returning = self.presence == PresenceVisual::Returning;
+        self.ripples.clear();
+
+        if let Some(nudge) = &mut self.idle_nudge {
+            nudge.age += dt;
+            let silent = nudge.mode == EffectiveMode::SilentVisual;
+            // Leave a gap between the capsule flashes; the wider edge waves can
+            // still trail softly behind each new wavefront.
+            let (starts, wave_duration, flash_duration): (&[f32], f32, f32) = if silent {
+                (&[0.0, 1.1, 2.2], 1.6, 0.95)
+            } else {
+                (&[0.0], 2.0, 1.6)
+            };
+            let amber = Palette::AMBER.lerp(Palette::GOLD, 0.38);
+            let mut pulse: f32 = 0.0;
+            for &start in starts {
+                let age = nudge.age - start;
+                if (0.0..wave_duration).contains(&age) {
+                    self.ripples.push(Ripple {
+                        age,
+                        duration: wave_duration,
+                        max_inward: if silent { 178.0 } else { 104.0 },
+                        max_along: if silent { 335.0 } else { 208.0 },
+                        intensity: if silent { 0.98 } else { 0.47 },
+                        color: amber.glow,
+                        origin_along_offset: 0.0,
+                    });
+                }
+                if (0.0..flash_duration).contains(&age) {
+                    let beat = (std::f32::consts::PI * age / flash_duration).sin().powi(2);
+                    pulse = pulse.max(beat);
+                }
+            }
+            palette = palette.lerp(amber, pulse * if silent { 0.90 } else { 0.42 });
+            glow = pulse * if silent { 1.12 } else { 0.43 };
+            peek_target = pulse * if silent { 32.0 } else { 12.0 };
+            if !silent && nudge.age < flash_duration {
+                shimmer = Some(ease_in_out_cubic(nudge.age / flash_duration));
+            }
+            if cursor_near {
+                peek_target *= 0.55;
+            }
+            if nudge.age >= starts[starts.len() - 1] + wave_duration {
+                self.idle_nudge = None;
+            }
+        }
+
+        if dragging {
+            self.peek_inward = 0.0;
+        } else if !hovered {
+            self.peek_inward += (peek_target - self.peek_inward) * (1.0 - (-dt * 18.0).exp());
+            if peek_target == 0.0 && self.peek_inward <= 0.05 {
+                self.peek_inward = 0.0;
+            }
+        }
+
+        let mut fill_ratio = (worked as f32 / LIMIT as f32).clamp(0.0, 1.0);
+        if returning {
+            if let Some(pos) = shimmer {
+                glow = 0.26 * (std::f32::consts::PI * pos).sin();
+                // Keep a subpixel film for the liquid sweep to catch immediately
+                // after reset, when the capsule would otherwise be empty.
+                fill_ratio = fill_ratio.max(0.004);
+            } else if self.palette_t >= 1.0 {
+                self.presence = PresenceVisual::Present;
+            }
+        }
+        self.last_palette = palette;
+
+        let hover_boost = ease_out_cubic(self.hover_t);
+        let glow_level = glow + hover_boost * 0.28;
+        VisualFrame {
+            palette,
+            phase: WorkPhase::from_worked(worked),
+            worked,
+            fill_ratio,
+            glow_level,
+            capsule_inward: self.peek_inward,
+            capsule_along: 0.0,
+            shimmer,
+            edge_ribbon: 0.0,
+            finale_urgency: 0.0,
+            golden_fuse_ratio: 1.0,
+            golden_fuse_alpha: 0.0,
+            hover_t: hover_boost,
+            hover_boost,
+            insistence: 0.0,
+            aura_visible: !dragging && (glow_level > 0.02 || !self.ripples.is_empty()),
+        }
+    }
+
+    fn transition_to_tone(&mut self, tone: usize) {
+        self.from_palette = self.last_palette;
+        self.to_palette = Palette::for_tone(tone);
+        self.palette_t = 0.0;
+        self.last_tone = tone;
+    }
+
+    fn advance_palette(&mut self, dt: f32) -> Palette {
+        self.palette_t = (self.palette_t + dt / 1.35).min(1.0);
+        self.from_palette.lerp(self.to_palette, smoothstep(self.palette_t))
+    }
+
+    fn advance_hover(&mut self, dt: f32, hovered: bool) {
+        let target = if hovered { 1.0 } else { 0.0 };
+        let speed = if hovered { 1.0 / 0.17 } else { 1.0 / 0.15 };
+        if (self.hover_t - target).abs() <= speed * dt {
+            self.hover_t = target;
+        } else if self.hover_t < target {
+            self.hover_t += speed * dt;
+        } else {
+            self.hover_t -= speed * dt;
+        }
+    }
+
+    fn advance_shimmer(&mut self, dt: f32) -> Option<f32> {
+        let shimmer = self.shimmer.as_mut()?;
+        shimmer.age += dt;
+        if shimmer.age >= shimmer.duration {
+            self.shimmer = None;
+            return None;
+        }
+        let raw = shimmer.age / shimmer.duration;
+        let pos = if shimmer.double_pass { (raw * 2.0) % 1.0 } else { raw };
+        Some(ease_in_out_cubic(pos))
     }
 
     fn start_peek(&mut self, amplitude: f32, duration: f32, wiggle: f32) {
@@ -1430,6 +1602,155 @@ mod tests {
         let frame = anim.step(0.08, 1020, EffectiveMode::SilentVisual, false, false, false, -200.0, 200.0);
         assert!(frame.capsule_inward > 0.0);
         assert!(frame.aura_visible);
+    }
+
+    #[test]
+    fn away_crossfades_then_stays_still_despite_overdue_or_bedtime() {
+        let mut anim = Animator::new();
+        let mode = EffectiveMode::SilentVisual;
+        let overdue = 3000;
+        let last_call = BedtimeVisual::LastCall { ratio: 0.1 };
+        let mut before = anim.step(0.05, overdue, mode, false, false, false, -180.0, 180.0);
+        for _ in 0..110 {
+            before = anim.step(0.05, overdue, mode, false, false, false, -180.0, 180.0);
+        }
+        assert!(before.capsule_inward > 0.0 && before.capsule_along.abs() > 0.0);
+        assert!(!anim.embers().is_empty());
+        anim.trigger_milestone(MILESTONE_OVERDUE, mode);
+        assert!(!anim.ripples().is_empty());
+
+        anim.set_away(true);
+        assert!(anim.needs_high_fps(overdue, false, false));
+        let first = anim.step(0.05, overdue, mode, false, false, false, -180.0, 180.0);
+        assert!(Palette::AWAY.mid.r < first.palette.mid.r);
+        assert!(first.palette.mid.r < before.palette.mid.r);
+        anim.trigger_milestone(MILESTONE_BEDTIME_LAST_CALL, mode);
+        let mut last_r = first.palette.mid.r;
+        for _ in 0..100 {
+            let frame = anim.step_with_bedtime(
+                0.05, overdue, mode, false, false, false, -180.0, 180.0, last_call,
+            );
+            assert!(frame.palette.mid.r <= last_r);
+            last_r = frame.palette.mid.r;
+            assert_eq!(frame.capsule_inward, 0.0);
+            assert_eq!(frame.capsule_along, 0.0);
+            assert_eq!(frame.glow_level, 0.0);
+            assert_eq!(frame.edge_ribbon, 0.0);
+            assert_eq!(frame.finale_urgency, 0.0);
+            assert_eq!(frame.golden_fuse_alpha, 0.0);
+            assert!(!frame.aura_visible);
+            assert!(frame.shimmer.is_none());
+            assert!(anim.embers().is_empty() && anim.ripples().is_empty());
+        }
+        assert_eq!(last_r, Palette::AWAY.mid.r);
+        assert!(!anim.needs_high_fps_with_bedtime(overdue, false, false, last_call));
+        anim.set_away(true);
+        assert!(!anim.needs_high_fps(overdue, false, false));
+        anim.set_away(false);
+        assert!(anim.needs_high_fps(0, false, false));
+        let resumed = anim.step(0.05, 0, mode, false, false, false, -180.0, 180.0);
+        assert!(Palette::BLUE.mid.r < resumed.palette.mid.r);
+        assert!(resumed.palette.mid.r < Palette::AWAY.mid.r);
+    }
+
+    #[test]
+    fn silent_idle_nudge_has_three_wider_brighter_waves_and_larger_peeks() {
+        const DT: f32 = 0.025;
+        const WORKED: u64 = 3000;
+        let measure = |mode| {
+            let mut anim = Animator::new();
+            anim.set_away(true);
+            let step = |anim: &mut Animator| {
+                anim.step(DT, WORKED, mode, false, false, false, -180.0, 180.0)
+            };
+            for _ in 0..60 {
+                step(&mut anim);
+            }
+            assert!(!anim.needs_high_fps(WORKED, false, false));
+            anim.trigger_idle_nudge(mode);
+            assert!(anim.needs_high_fps(WORKED, false, false));
+
+            let (mut peak_aura, mut peak_peek, mut peak_reach, mut peak_warmth) =
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let mut wave_count = 0;
+            let mut latest_wave_age = f32::INFINITY;
+            let mut steps = 0;
+            while anim.needs_high_fps(WORKED, false, false) && steps < 200 {
+                let frame = step(&mut anim);
+                peak_peek = peak_peek.max(frame.capsule_inward);
+                peak_warmth = peak_warmth.max(frame.palette.mid.r);
+                let age = anim.ripples().last().map_or(f32::INFINITY, |wave| wave.age);
+                if age < latest_wave_age {
+                    wave_count += 1;
+                }
+                latest_wave_age = age;
+                for wave in anim.ripples() {
+                    assert!(frame.aura_visible);
+                    peak_aura = peak_aura.max(wave.alpha());
+                    peak_reach = peak_reach.max(wave.radius_along());
+                }
+                assert!(anim.embers().is_empty());
+                assert_eq!(frame.edge_ribbon, 0.0);
+                steps += 1;
+            }
+            assert!(!anim.needs_high_fps(WORKED, false, false));
+            let settled = step(&mut anim);
+            assert!(!settled.aura_visible);
+            assert_eq!(settled.capsule_inward, 0.0);
+            assert_eq!(settled.palette.mid.argb(1.0), Palette::AWAY.mid.argb(1.0));
+            (peak_aura, peak_peek, peak_reach, peak_warmth, wave_count, steps as f32 * DT)
+        };
+
+        let (sound_aura, sound_peek, sound_reach, sound_warmth, sound_waves, sound_secs) =
+            measure(EffectiveMode::Sound);
+        let (silent_aura, silent_peek, silent_reach, silent_warmth, silent_waves, silent_secs) =
+            measure(EffectiveMode::SilentVisual);
+        assert_eq!((sound_waves, silent_waves), (1, 3));
+        assert!((2.0..=2.05).contains(&sound_secs));
+        assert!((3.8..=3.85).contains(&silent_secs));
+        assert!(silent_aura > sound_aura * 1.8);
+        assert!(silent_peek > sound_peek * 2.0);
+        assert!(silent_reach > sound_reach && silent_warmth > sound_warmth);
+    }
+
+    #[test]
+    fn return_shimmer_sweeps_from_away_to_blue_and_then_sleeps() {
+        let mut anim = Animator::new();
+        anim.set_away(true);
+        let step = |anim: &mut Animator, dt| {
+            anim.step(dt, 0, EffectiveMode::Sound, false, false, false, -180.0, 180.0)
+        };
+        for _ in 0..30 {
+            step(&mut anim, 0.05);
+        }
+        // Starting the return during a nudge cancels the amber cue, without snapping colors.
+        anim.trigger_idle_nudge(EffectiveMode::SilentVisual);
+        let before = step(&mut anim, 0.12);
+        anim.reset();
+        anim.trigger_return_shimmer();
+        assert!(anim.needs_high_fps(0, false, false));
+        let first = step(&mut anim, 0.0);
+        assert_eq!(first.palette.mid.argb(1.0), before.palette.mid.argb(1.0));
+        assert_eq!(first.shimmer, Some(0.0));
+        assert!(first.fill_ratio * 160.0 > 0.5);
+        let mut previous = 0.0;
+        for _ in 0..23 {
+            let frame = step(&mut anim, 0.05);
+            let position = frame.shimmer.unwrap();
+            assert!(position > previous);
+            previous = position;
+            assert!(anim.needs_high_fps(0, false, false));
+            assert!(anim.ripples().is_empty());
+            assert_eq!(frame.capsule_inward, 0.0);
+        }
+        let fade = step(&mut anim, 0.10);
+        assert!(fade.shimmer.is_none());
+        assert!(anim.needs_high_fps(0, false, false));
+        let settled = step(&mut anim, 0.12);
+        assert_eq!(settled.palette.mid.argb(1.0), Palette::BLUE.mid.argb(1.0));
+        assert_eq!(settled.fill_ratio, 0.0);
+        assert!(!settled.aura_visible);
+        assert!(!anim.needs_high_fps(0, false, false));
     }
 
     #[test]

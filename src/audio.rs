@@ -44,10 +44,11 @@ pub enum SoundCue {
     BedtimeWindDown = 6,
     BedtimeLastCall = 7,
     BedtimeCurtain = 8,
+    IdleNudge = 9,
 }
 
 impl SoundCue {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::GoldenEnter,
         Self::OptimalRest,
         Self::GoldenLastMin,
@@ -57,6 +58,7 @@ impl SoundCue {
         Self::BedtimeWindDown,
         Self::BedtimeLastCall,
         Self::BedtimeCurtain,
+        Self::IdleNudge,
     ];
 }
 
@@ -156,6 +158,18 @@ const NIGHT_CURTAIN: Timbre = Timbre {
     ..NIGHT_LULLABY
 };
 
+const IDLE_WOOD_CHIME: Timbre = Timbre {
+    harm2: 0.075,
+    harm2_decay: 0.28,
+    harm3: 0.018,
+    harm3_decay: 0.12,
+    sub_oct: 0.10,
+    sub_decay: 0.72,
+    shimmer_weight: 0.0,
+    shimmer_detune_hz: 0.0,
+    master_gain: 0.34,
+};
+
 fn cue_spec(cue: SoundCue) -> (Timbre, &'static [Note]) {
     // Standard equal-temperament frequencies (A4 = 440 Hz)
     const C4: f64 = 261.63;
@@ -164,8 +178,10 @@ fn cue_spec(cue: SoundCue) -> (Timbre, &'static [Note]) {
     const G4: f64 = 392.00;
     const A4: f64 = 440.00;
     const C5: f64 = 523.25;
+    const D5: f64 = 587.33;
     const E5: f64 = 659.25;
     const G5: f64 = 783.99;
+    const A5: f64 = 880.00;
     const B5: f64 = 987.77;
     const C6: f64 = 1046.50;
     const D6: f64 = 1174.66;
@@ -217,6 +233,11 @@ fn cue_spec(cue: SoundCue) -> (Timbre, &'static [Note]) {
         Note { start: 0.62, duration: 1.55, freq: C5, gain: 0.52, attack: 0.042, decay_tau: 0.52, pan: 0.10 },
     ];
 
+    const IDLE_NUDGE: &[Note] = &[
+        Note { start: 0.00, duration: 0.17, freq: D5, gain: 1.00, attack: 0.008, decay_tau: 0.067, pan: -0.08 },
+        Note { start: 0.18, duration: 0.19, freq: A5, gain: 0.84, attack: 0.008, decay_tau: 0.072, pan: 0.08 },
+    ];
+
     match cue {
         SoundCue::GoldenEnter => (DAYTIME_GENTLE, GOLDEN_ENTER),
         SoundCue::OptimalRest => (DAYTIME_CHIME, OPTIMAL_REST),
@@ -227,6 +248,7 @@ fn cue_spec(cue: SoundCue) -> (Timbre, &'static [Note]) {
         SoundCue::BedtimeWindDown => (NIGHT_LULLABY, BEDTIME_WINDDOWN),
         SoundCue::BedtimeLastCall => (NIGHT_LULLABY, BEDTIME_LAST_CALL),
         SoundCue::BedtimeCurtain => (NIGHT_CURTAIN, BEDTIME_CURTAIN),
+        SoundCue::IdleNudge => (IDLE_WOOD_CHIME, IDLE_NUDGE),
     }
 }
 
