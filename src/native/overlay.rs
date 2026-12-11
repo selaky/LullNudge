@@ -10,7 +10,7 @@ use crate::{
         BedtimeVisual, MILESTONE_BEDTIME_LAST_CALL, MILESTONE_BEDTIME_OVERDUE,
         MILESTONE_BEDTIME_WINDDOWN, Palette, ease_out_cubic,
     },
-    audio::{EffectiveMode, SoundCue},
+    audio::SoundCue,
     bedtime::{
         BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS,
         LocalClock, format_overdue_duration, snooze_duration_secs, veil_intensity,
@@ -636,13 +636,13 @@ impl App {
         self.previous_work = 0;
         self.anim.reset();
         self.anim.set_away(self.presence.is_away());
-        self.render_work_frame(0.0);
         if natural {
             self.refresh_audio_state(true);
-            if self.effective_mode() == EffectiveMode::Sound {
-                self.sound.play(SoundCue::RestDone);
-            }
+            let level = self.visual_cue_level();
+            self.sound.play(SoundCue::RestDone);
+            self.anim.trigger_rest_done(level);
         }
+        self.render_work_frame(0.0);
         self.update_timer_cadence();
     }
 
@@ -680,9 +680,7 @@ impl App {
         }
         if play_sound {
             self.refresh_audio_state(true);
-            if self.effective_mode() == EffectiveMode::Sound {
-                self.sound.play(SoundCue::BedtimeCurtain);
-            }
+            self.sound.play(SoundCue::BedtimeCurtain);
         }
         self.update_timer_cadence();
         true
@@ -744,7 +742,7 @@ impl App {
         self.bedtime_snooze_count = self.bedtime_snooze_count.saturating_add(1);
         self.close_bedtime_curtain();
         self.anim
-            .trigger_milestone(MILESTONE_BEDTIME_OVERDUE, self.effective_mode());
+            .trigger_milestone(MILESTONE_BEDTIME_OVERDUE, self.visual_cue_level());
         self.render_work_frame(0.0);
         self.update_timer_cadence();
     }
@@ -1185,11 +1183,9 @@ impl App {
             bedtime_stage_cue(&mut self.bedtime_prev_stage, stage, can_play)
         {
             self.refresh_audio_state(true);
-            let mode = self.effective_mode();
-            if mode == EffectiveMode::Sound {
-                self.sound.play(sound);
-            }
-            self.anim.trigger_milestone(milestone, mode);
+            let level = self.visual_cue_level();
+            self.sound.play(sound);
+            self.anim.trigger_milestone(milestone, level);
         }
         if allow_auto_trigger
             && self.overlay_fade_out.is_none()

@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{
     anim::{VisualFrame, WorkPhase},
-    audio::EffectiveMode,
     bedtime::{BedtimePhase, format_overdue_duration},
     model::LIMIT,
 };
@@ -201,7 +200,7 @@ impl App {
     pub(super) fn render_work_frame(&mut self, dt: f32) {
         let tick_now = now();
         let worked = self.worked();
-        let mode = self.effective_mode();
+        let level = self.visual_cue_level();
         let dragging = self.drag.is_some();
         let cursor_near = if dragging {
             false
@@ -214,7 +213,7 @@ impl App {
         let frame = self.anim.step_with_bedtime(
             dt,
             worked,
-            mode,
+            level,
             hovered,
             cursor_near,
             dragging,
@@ -450,11 +449,11 @@ impl App {
         let strip_h = surface.height as f32 / self.scale;
         let horiz = self.dock.edge.horizontal();
 
-        // 1. Ambient Edge Crimson Light Ribbon (Overdue2 / Overdue3)
+        // 1. Ambient / Cue-Burst Full-Edge Light Ribbon
         if frame.edge_ribbon > 0.01 {
-            let depth = 22.0 + 30.0 * frame.insistence;
-            let a = (frame.edge_ribbon * 0.42).min(0.46);
-            let rgb = frame.palette.glow;
+            let depth = 24.0 + 32.0 * frame.insistence.max(frame.edge_ribbon * 0.85);
+            let a = (frame.edge_ribbon * 0.44).min(0.50);
+            let rgb = frame.edge_ribbon_color;
             match self.dock.edge {
                 Edge::Left => surface.fill_linear_gradient_rect(
                     0.0,
@@ -785,34 +784,31 @@ impl App {
             StringAlignmentNear,
         );
 
-        // Subtle top-right mode badge (silent visual vs sound)
-        let mode_label = match self.effective_mode() {
-            EffectiveMode::SilentVisual => "静音",
-            EffectiveMode::Sound => "有声",
-        };
-        let badge_bg = match self.effective_mode() {
-            EffectiveMode::SilentVisual => frame.palette.glow.argb(0.18),
-            EffectiveMode::Sound => 0x16ffffff,
-        };
-        let badge_fg = match self.effective_mode() {
-            EffectiveMode::SilentVisual => frame.palette.accent_text.argb(0.95),
-            EffectiveMode::Sound => 0xff9aa1ad,
-        };
-        surface.fill_rounded_rect(x + w - 46.0, y + 12.0, 34.0, 18.0, 6.0, badge_bg);
-        surface.text(
-            mode_label,
-            "Microsoft YaHei UI",
-            10.0,
-            false,
-            RectF {
-                X: x + w - 46.0,
-                Y: y + 12.0,
-                Width: 34.0,
-                Height: 18.0,
-            },
-            badge_fg,
-            true,
-        );
+        // Show a subtle top-right badge only when enhanced visual cues are active.
+        if self.visual_cue_level().is_enhanced() {
+            surface.fill_rounded_rect(
+                x + w - 46.0,
+                y + 12.0,
+                34.0,
+                18.0,
+                6.0,
+                frame.palette.glow.argb(0.18),
+            );
+            surface.text(
+                "增强",
+                "Microsoft YaHei UI",
+                10.0,
+                false,
+                RectF {
+                    X: x + w - 46.0,
+                    Y: y + 12.0,
+                    Width: 34.0,
+                    Height: 18.0,
+                },
+                frame.palette.accent_text.argb(0.95),
+                true,
+            );
+        }
 
         // Row 2: Colored dot + phase status
         let status = match self.bedtime.phase {

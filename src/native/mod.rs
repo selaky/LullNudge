@@ -17,7 +17,7 @@ use crate::{
         Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
         MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
     },
-    audio::{EffectiveMode, ReminderMode, SoundCue, SoundPlayer},
+    audio::{SoundCue, SoundPlayer, VisualCueLevel, VisualCueMode},
     autostart,
     bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
     model::{BONUS, LIMIT, Rest, Session, WORK},
@@ -226,7 +226,7 @@ struct App {
     menu_last_activity: Option<u64>,
     selected: Option<MenuAction>,
     menu_keyboard_selection: bool,
-    hover_segment: Option<ReminderMode>,
+    hover_segment: Option<VisualCueMode>,
     hover_bedtime_seg: Option<BedtimeSegment>,
     hover_away_seg: Option<AwayMode>,
     autostart: autostart::Worker,
@@ -234,7 +234,7 @@ struct App {
     background_errors: VecDeque<BackgroundError>,
     next_update_check: u64,
     restart_after_exit: Option<PathBuf>,
-    reminder_mode: ReminderMode,
+    visual_cue_mode: VisualCueMode,
     system_muted: bool,
     last_audio_check: u64,
     anim: Animator,
@@ -242,12 +242,12 @@ struct App {
 }
 
 impl App {
-    fn effective_mode(&self) -> EffectiveMode {
-        self.reminder_mode.resolve(self.system_muted)
+    fn visual_cue_level(&self) -> VisualCueLevel {
+        self.visual_cue_mode.resolve(self.system_muted)
     }
 
     fn refresh_audio_state(&mut self, force: bool) {
-        if self.reminder_mode != ReminderMode::Auto && !force {
+        if self.visual_cue_mode != VisualCueMode::Auto && !force {
             return;
         }
         let current = now();
@@ -356,11 +356,9 @@ impl App {
             Some(PresenceEvent::IdleNudge { .. }) => {
                 if !self.curtain.in_shutdown_grace(tick_now) {
                     self.refresh_audio_state(true);
-                    let mode = self.effective_mode();
-                    if mode == EffectiveMode::Sound {
-                        self.sound.play(SoundCue::IdleNudge);
-                    }
-                    self.anim.trigger_idle_nudge(mode);
+                    let level = self.visual_cue_level();
+                    self.sound.play(SoundCue::IdleNudge);
+                    self.anim.trigger_idle_nudge(level);
                 }
             }
             Some(PresenceEvent::SilentReset { reset_cycle, .. }) => {
@@ -406,11 +404,9 @@ impl App {
 
     fn trigger_work_milestone(&mut self, index: usize, cue: SoundCue) {
         self.refresh_audio_state(true);
-        let mode = self.effective_mode();
-        if mode == EffectiveMode::Sound {
-            self.sound.play(cue);
-        }
-        self.anim.trigger_milestone(index, mode);
+        let level = self.visual_cue_level();
+        self.sound.play(cue);
+        self.anim.trigger_milestone(index, level);
     }
 
     fn tick(&mut self, force_presence_sample: bool) -> bool {
@@ -452,9 +448,9 @@ impl App {
             return true;
         }
 
-        let previous_mode = self.effective_mode();
+        let previous_level = self.visual_cue_level();
         self.refresh_audio_state(false);
-        if self.popup.is_some() && self.effective_mode() != previous_mode {
+        if self.popup.is_some() && self.visual_cue_level() != previous_level {
             self.draw_menu();
         }
         let worked = self.worked();
@@ -851,7 +847,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             background_errors: VecDeque::new(),
             next_update_check: tick + updater::STARTUP_CHECK_DELAY_TICKS,
             restart_after_exit: None,
-            reminder_mode: ReminderMode::load(),
+            visual_cue_mode: VisualCueMode::load(),
             system_muted: crate::audio::is_system_muted(),
             last_audio_check: tick,
             anim: Animator::new(),

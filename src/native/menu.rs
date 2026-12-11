@@ -1,7 +1,7 @@
 use super::{App, BLUR, CLOSE, gdi::Surface, now, report_error, show_update_error, win};
 use crate::{
     anim::Palette,
-    audio::{EffectiveMode, ReminderMode},
+    audio::VisualCueMode,
     autostart::State as StartupState,
     bedtime::{BedtimeConfig, BedtimeSnapshot, STEP_MINUTES},
     presence::AwayMode,
@@ -33,10 +33,10 @@ pub(super) fn menu_blocks_bedtime(last_activity: Option<u64>, tick_now: u64) -> 
     last_activity.is_some_and(|last| tick_now.saturating_sub(last) < MENU_GRACE_TICKS)
 }
 
-const REMINDER_MODES: [(&str, ReminderMode); 3] = [
-    ("自动", ReminderMode::Auto),
-    ("声音", ReminderMode::Sound),
-    ("静音", ReminderMode::SilentVisual),
+const VISUAL_CUE_MODES: [(&str, VisualCueMode); 3] = [
+    ("自动", VisualCueMode::Auto),
+    ("标准", VisualCueMode::Standard),
+    ("增强", VisualCueMode::Enhanced),
 ];
 const AWAY_MODES: [(&str, AwayMode); 3] = [
     ("自动", AwayMode::Auto),
@@ -63,7 +63,7 @@ fn next_background_error(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
-    ReminderMode,
+    VisualCueMode,
     BedtimeToggle,
     BedtimeTime,
     AwayMode,
@@ -86,7 +86,7 @@ struct MenuRow {
 impl MenuRow {
     fn bounds(self, width: f32) -> RectF {
         let x = match self.action {
-            MenuAction::ReminderMode | MenuAction::BedtimeTime | MenuAction::AwayMode => {
+            MenuAction::VisualCueMode | MenuAction::BedtimeTime | MenuAction::AwayMode => {
                 CONTROL_INSET
             }
             _ => ROW_INSET,
@@ -102,7 +102,7 @@ impl MenuRow {
 
 pub(super) struct MenuModel {
     rows: Vec<MenuRow>,
-    reminder_header_y: f32,
+    visual_cue_header_y: f32,
     bedtime_stepper_y: f32,
     away_header_y: f32,
     dividers: [f32; 5],
@@ -115,15 +115,15 @@ impl MenuModel {
         let skip = Self::skip_action(config, bedtime);
         let mut rows = Vec::with_capacity(10);
 
-        let reminder_header_y = 10.0;
-        let reminder_control_y = reminder_header_y + HEADER_HEIGHT + 5.0;
+        let visual_cue_header_y = 10.0;
+        let visual_cue_control_y = visual_cue_header_y + HEADER_HEIGHT + 5.0;
         rows.push(MenuRow {
-            action: MenuAction::ReminderMode,
-            y: reminder_control_y,
+            action: MenuAction::VisualCueMode,
+            y: visual_cue_control_y,
             height: CONTROL_HEIGHT,
         });
 
-        let divider_1 = reminder_control_y + CONTROL_HEIGHT + 8.0;
+        let divider_1 = visual_cue_control_y + CONTROL_HEIGHT + 8.0;
         let bedtime_toggle_y = divider_1 + 1.0 + 6.0;
         rows.push(MenuRow {
             action: MenuAction::BedtimeToggle,
@@ -152,7 +152,7 @@ impl MenuModel {
         }
 
         let divider_2 = cursor_y + 7.0;
-        let away_header_y = divider_2 + 1.0 + reminder_header_y;
+        let away_header_y = divider_2 + 1.0 + visual_cue_header_y;
         let away_control_y = away_header_y + HEADER_HEIGHT + 5.0;
         rows.push(MenuRow {
             action: MenuAction::AwayMode,
@@ -192,7 +192,7 @@ impl MenuModel {
 
         Self {
             rows,
-            reminder_header_y,
+            visual_cue_header_y,
             bedtime_stepper_y,
             away_header_y,
             dividers: [divider_1, divider_2, divider_3, divider_4, divider_5],
@@ -277,7 +277,7 @@ pub(super) enum BedtimeSegment {
 
 enum MenuPointer {
     Action(MenuAction),
-    Reminder(ReminderMode),
+    VisualCue(VisualCueMode),
     Bedtime(BedtimeSegment),
     Away(AwayMode),
 }
@@ -494,6 +494,7 @@ impl App {
         self.anim.clear_hover();
         self.set_hud_visible(false);
         self.autostart.refresh();
+        self.refresh_audio_state(true);
         self.update_bedtime(now(), false);
         self.menu_model = MenuModel::new(self.bedtime_config, self.bedtime);
         self.selected = None;
@@ -642,56 +643,46 @@ impl App {
         );
         surface.line(14.0, 1.0, width - 14.0, 1.0, 0x18ffffff, 1.0);
 
-        // Section 1: Reminder mode header + live effective status
-        let reminder_header_y = self.menu_model.reminder_header_y;
+        // Section 1: Visual cue enhancement header + auto-active status
+        let visual_cue_header_y = self.menu_model.visual_cue_header_y;
         surface.text_aligned(
-            "提醒模式",
+            "视觉增强",
             "Microsoft YaHei UI",
             11.5,
             false,
             RectF {
                 X: CONTROL_INSET,
-                Y: reminder_header_y,
+                Y: visual_cue_header_y,
                 Width: 76.0,
                 Height: HEADER_HEIGHT,
             },
             0xffcfd5df,
             StringAlignmentNear,
         );
-        let live_hint = match self.reminder_mode {
-            ReminderMode::Auto => match self.effective_mode() {
-                EffectiveMode::Sound => "当前: 有声",
-                EffectiveMode::SilentVisual => "当前: 静音",
-            },
-            ReminderMode::Sound => "固定有声",
-            ReminderMode::SilentVisual => "固定静音",
-        };
-        surface.text_aligned(
-            live_hint,
-            "Microsoft YaHei UI",
-            10.5,
-            false,
-            RectF {
-                X: 88.0,
-                Y: reminder_header_y,
-                Width: width - 88.0 - CONTROL_INSET,
-                Height: HEADER_HEIGHT,
-            },
-            if self.effective_mode() == EffectiveMode::SilentVisual {
-                0xff72d8ff
-            } else {
-                0xff8b92a0
-            },
-            StringAlignmentFar,
-        );
+        if self.visual_cue_mode == VisualCueMode::Auto && self.visual_cue_level().is_enhanced() {
+            surface.text_aligned(
+                "已增强",
+                "Microsoft YaHei UI",
+                10.5,
+                false,
+                RectF {
+                    X: 88.0,
+                    Y: visual_cue_header_y,
+                    Width: width - 88.0 - CONTROL_INSET,
+                    Height: HEADER_HEIGHT,
+                },
+                0xff72d8ff,
+                StringAlignmentFar,
+            );
+        }
 
         draw_three_segments(
             surface,
-            self.menu_model.row(MenuAction::ReminderMode).bounds(width),
-            REMINDER_MODES,
-            self.reminder_mode,
+            self.menu_model.row(MenuAction::VisualCueMode).bounds(width),
+            VISUAL_CUE_MODES,
+            self.visual_cue_mode,
             self.hover_segment,
-            self.selected == Some(MenuAction::ReminderMode),
+            self.selected == Some(MenuAction::VisualCueMode),
         );
 
         // Section 2: Bedtime reminder header with real Toggle Switch
@@ -924,7 +915,7 @@ impl App {
         for row in &self.menu_model.rows {
             let selected = self.selected == Some(row.action);
             let (text, color, hover_fill, hint, check, dot) = match row.action {
-                MenuAction::ReminderMode
+                MenuAction::VisualCueMode
                 | MenuAction::BedtimeToggle
                 | MenuAction::BedtimeTime
                 | MenuAction::AwayMode => {
@@ -1140,9 +1131,9 @@ impl App {
         surface.ellipse(knob_x, knob_y, knob, knob, knob_color);
     }
 
-    fn set_reminder_mode(&mut self, mode: ReminderMode) -> Result<(), String> {
+    fn set_visual_cue_mode(&mut self, mode: VisualCueMode) -> Result<(), String> {
         mode.save()?;
-        self.reminder_mode = mode;
+        self.visual_cue_mode = mode;
         self.refresh_audio_state(true);
         self.render_work_frame(0.0);
         if self.popup.is_some() {
@@ -1211,7 +1202,9 @@ impl App {
 
     fn activate_menu(&mut self, action: MenuAction) -> Result<bool, String> {
         match action {
-            MenuAction::ReminderMode => self.set_reminder_mode(self.reminder_mode.next())?,
+            MenuAction::VisualCueMode => {
+                self.set_visual_cue_mode(self.visual_cue_mode.next())?
+            }
             MenuAction::BedtimeToggle => self.toggle_bedtime_enabled()?,
             MenuAction::BedtimeTime => (),
             MenuAction::AwayMode => self.set_away_mode(self.presence.mode().next()),
@@ -1267,10 +1260,12 @@ impl App {
         let action = self.menu_model.hit(width, x, y)?;
         let row = self.menu_model.row(action).bounds(width);
         match action {
-            MenuAction::ReminderMode => {
-                segment_hit(three_segments(row), REMINDER_MODES.map(|(_, mode)| mode), x)
-                    .map(MenuPointer::Reminder)
-            }
+            MenuAction::VisualCueMode => segment_hit(
+                three_segments(row),
+                VISUAL_CUE_MODES.map(|(_, mode)| mode),
+                x,
+            )
+            .map(MenuPointer::VisualCue),
             MenuAction::AwayMode => {
                 segment_hit(three_segments(row), AWAY_MODES.map(|(_, mode)| mode), x)
                     .map(MenuPointer::Away)
@@ -1301,7 +1296,7 @@ impl App {
         match message.message {
             CLOSE => self.hide_menu(),
             WM_LBUTTONUP if self.popup.is_some() => match self.menu_pointer_target(x, y) {
-                Some(MenuPointer::Reminder(mode)) => self.set_reminder_mode(mode)?,
+                Some(MenuPointer::VisualCue(mode)) => self.set_visual_cue_mode(mode)?,
                 Some(MenuPointer::Away(mode)) => self.set_away_mode(mode),
                 Some(MenuPointer::Bedtime(BedtimeSegment::Earlier)) => {
                     self.step_bedtime(-STEP_MINUTES)?;
@@ -1316,7 +1311,7 @@ impl App {
             WM_MOUSEMOVE if self.popup.is_some() => {
                 let (action, mode, segment, away) = match self.menu_pointer_target(x, y) {
                     Some(MenuPointer::Action(action)) => (Some(action), None, None, None),
-                    Some(MenuPointer::Reminder(mode)) => (None, Some(mode), None, None),
+                    Some(MenuPointer::VisualCue(mode)) => (None, Some(mode), None, None),
                     Some(MenuPointer::Bedtime(segment)) => (None, None, Some(segment), None),
                     Some(MenuPointer::Away(mode)) => (None, None, None, Some(mode)),
                     None => (None, None, None, None),
@@ -1379,11 +1374,11 @@ impl App {
                     self.selected = Some(self.menu_model.step(selected, key == VK_DOWN));
                     self.draw_menu();
                 }
-                (VK_RIGHT, Some(MenuAction::ReminderMode)) => {
-                    self.set_reminder_mode(self.reminder_mode.next())?
+                (VK_RIGHT, Some(MenuAction::VisualCueMode)) => {
+                    self.set_visual_cue_mode(self.visual_cue_mode.next())?
                 }
-                (VK_LEFT, Some(MenuAction::ReminderMode)) => {
-                    self.set_reminder_mode(self.reminder_mode.prev())?
+                (VK_LEFT, Some(MenuAction::VisualCueMode)) => {
+                    self.set_visual_cue_mode(self.visual_cue_mode.prev())?
                 }
                 (VK_RIGHT, Some(MenuAction::AwayMode)) => {
                     self.set_away_mode(self.presence.mode().next())
@@ -1467,7 +1462,7 @@ mod tests {
             (
                 &before,
                 &[
-                    ReminderMode,
+                    VisualCueMode,
                     BedtimeToggle,
                     BedtimeTime,
                     AwayMode,
@@ -1481,7 +1476,7 @@ mod tests {
             (
                 &evening,
                 &[
-                    ReminderMode,
+                    VisualCueMode,
                     BedtimeToggle,
                     BedtimeTime,
                     SkipTonight,
@@ -1496,7 +1491,7 @@ mod tests {
             (
                 &late,
                 &[
-                    ReminderMode,
+                    VisualCueMode,
                     BedtimeToggle,
                     BedtimeTime,
                     SkipTonight,
@@ -1511,7 +1506,7 @@ mod tests {
             (
                 &morning,
                 &[
-                    ReminderMode,
+                    VisualCueMode,
                     BedtimeToggle,
                     BedtimeTime,
                     AwayMode,
@@ -1531,8 +1526,8 @@ mod tests {
                 assert_eq!(selected, Some(*action));
             }
             assert_eq!(model.rows.len(), actions.len());
-            assert_eq!(model.step(selected, true), ReminderMode);
-            assert_eq!(model.step(Some(ReminderMode), false), Exit);
+            assert_eq!(model.step(selected, true), VisualCueMode);
+            assert_eq!(model.step(Some(VisualCueMode), false), Exit);
         }
         // SkipTonight sits inside the bedtime section with a 5px top gap + ROW_HEIGHT.
         assert_eq!(evening.height() - before.height(), ROW_HEIGHT + 5.0);
@@ -1597,17 +1592,17 @@ mod tests {
     }
 
     #[test]
-    fn away_row_matches_reminder_geometry_and_hits_all_three_segments() {
+    fn away_row_matches_visual_cue_geometry_and_hits_all_three_segments() {
         let model = model_at(BedtimeConfig::default(), 4, 23, 0, 0);
         let row = model.row(MenuAction::AwayMode).bounds(MENU_WIDTH);
-        let reminder = model.row(MenuAction::ReminderMode).bounds(MENU_WIDTH);
+        let visual_cue = model.row(MenuAction::VisualCueMode).bounds(MENU_WIDTH);
         assert_eq!(
             (row.X, row.Width, row.Height),
-            (reminder.X, reminder.Width, reminder.Height)
+            (visual_cue.X, visual_cue.Width, visual_cue.Height)
         );
         assert_eq!(
             row.Y - model.away_header_y,
-            reminder.Y - model.reminder_header_y
+            visual_cue.Y - model.visual_cue_header_y
         );
         assert!(model.away_header_y > model.dividers[1]);
         assert!(row.Y + row.Height < model.dividers[2]);

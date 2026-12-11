@@ -378,56 +378,62 @@ fn play_wav_sync(wav: &[u8]) {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u32)]
-pub enum ReminderMode {
+pub enum VisualCueMode {
     #[default]
     Auto = 0,
-    Sound = 1,
-    SilentVisual = 2,
+    Standard = 1,
+    Enhanced = 2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EffectiveMode {
-    Sound,
-    SilentVisual,
+pub enum VisualCueLevel {
+    Standard,
+    Enhanced,
 }
 
-impl ReminderMode {
+impl VisualCueLevel {
+    pub fn is_enhanced(self) -> bool {
+        self == Self::Enhanced
+    }
+}
+
+impl VisualCueMode {
     pub fn from_u32(value: u32) -> Option<Self> {
         match value {
             0 => Some(Self::Auto),
-            1 => Some(Self::Sound),
-            2 => Some(Self::SilentVisual),
+            1 => Some(Self::Standard),
+            2 => Some(Self::Enhanced),
             _ => None,
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Auto => Self::Sound,
-            Self::Sound => Self::SilentVisual,
-            Self::SilentVisual => Self::Auto,
+            Self::Auto => Self::Standard,
+            Self::Standard => Self::Enhanced,
+            Self::Enhanced => Self::Auto,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Auto => Self::SilentVisual,
-            Self::Sound => Self::Auto,
-            Self::SilentVisual => Self::Sound,
+            Self::Auto => Self::Enhanced,
+            Self::Standard => Self::Auto,
+            Self::Enhanced => Self::Standard,
         }
     }
 
-    pub fn resolve(self, system_muted: bool) -> EffectiveMode {
+    pub fn resolve(self, system_muted: bool) -> VisualCueLevel {
         match self {
             Self::Auto => {
                 if system_muted {
-                    EffectiveMode::SilentVisual
+                    VisualCueLevel::Enhanced
                 } else {
-                    EffectiveMode::Sound
+                    VisualCueLevel::Standard
                 }
             }
-            Self::Sound => EffectiveMode::Sound,
-            Self::SilentVisual => EffectiveMode::SilentVisual,
+            Self::Standard => VisualCueLevel::Standard,
+            Self::Enhanced => VisualCueLevel::Enhanced,
         }
     }
 
@@ -468,7 +474,7 @@ impl ReminderMode {
         };
         if status != ERROR_SUCCESS {
             return Err(format!(
-                "保存提醒模式失败：{}",
+                "保存视觉增强设置失败：{}",
                 std::io::Error::from_raw_os_error(status as i32)
             ));
         }
@@ -487,7 +493,7 @@ impl ReminderMode {
         };
         if status != ERROR_SUCCESS {
             return Err(format!(
-                "保存提醒模式失败：{}",
+                "保存视觉增强设置失败：{}",
                 std::io::Error::from_raw_os_error(status as i32)
             ));
         }
@@ -531,18 +537,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reminder_mode_resolves_and_cycles() {
-        assert_eq!(ReminderMode::Auto.resolve(false), EffectiveMode::Sound);
-        assert_eq!(ReminderMode::Auto.resolve(true), EffectiveMode::SilentVisual);
-        assert_eq!(ReminderMode::Sound.resolve(true), EffectiveMode::Sound);
+    fn visual_cue_mode_resolves_and_cycles() {
+        assert_eq!(VisualCueMode::Auto.resolve(false), VisualCueLevel::Standard);
+        assert_eq!(VisualCueMode::Auto.resolve(true), VisualCueLevel::Enhanced);
         assert_eq!(
-            ReminderMode::SilentVisual.resolve(false),
-            EffectiveMode::SilentVisual
+            VisualCueMode::Standard.resolve(true),
+            VisualCueLevel::Standard
         );
-        assert_eq!(ReminderMode::Auto.next(), ReminderMode::Sound);
-        assert_eq!(ReminderMode::Sound.next(), ReminderMode::SilentVisual);
-        assert_eq!(ReminderMode::SilentVisual.next(), ReminderMode::Auto);
-        assert_eq!(ReminderMode::Auto.prev(), ReminderMode::SilentVisual);
+        assert_eq!(
+            VisualCueMode::Enhanced.resolve(false),
+            VisualCueLevel::Enhanced
+        );
+        assert!(!VisualCueLevel::Standard.is_enhanced());
+        assert!(VisualCueLevel::Enhanced.is_enhanced());
+        assert_eq!(VisualCueMode::Auto.next(), VisualCueMode::Standard);
+        assert_eq!(VisualCueMode::Standard.next(), VisualCueMode::Enhanced);
+        assert_eq!(VisualCueMode::Enhanced.next(), VisualCueMode::Auto);
+        assert_eq!(VisualCueMode::Auto.prev(), VisualCueMode::Enhanced);
     }
 
     #[test]

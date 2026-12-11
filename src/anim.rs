@@ -1,4 +1,4 @@
-use crate::audio::EffectiveMode;
+use crate::audio::VisualCueLevel;
 use crate::model::{BONUS, LIMIT, WORK};
 use std::f32::consts::TAU;
 
@@ -214,6 +214,9 @@ impl Ripple {
     }
 
     pub fn alpha(&self) -> f32 {
+        if self.age <= 0.0 || self.age >= self.duration {
+            return 0.0;
+        }
         let p = self.progress();
         let fade_in = (p / 0.14).clamp(0.0, 1.0);
         let fade_out = (1.0 - p).powf(1.85);
@@ -295,6 +298,29 @@ struct ShimmerAnim {
     double_pass: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EdgeFlash {
+    age: f32,
+    duration: f32,
+    peak: f32,
+    beats: u8,
+    color: Rgb,
+}
+
+impl EdgeFlash {
+    fn sample(&self) -> f32 {
+        if self.age <= 0.0 || self.age >= self.duration {
+            return 0.0;
+        }
+        let t = (self.age / self.duration).clamp(0.0, 1.0);
+        let beats = self.beats.max(1) as f32;
+        let beat_phase = (t * beats).fract();
+        let pulse = (std::f32::consts::PI * beat_phase).sin().powi(2);
+        let envelope = (1.0 - t * 0.25).clamp(0.0, 1.0);
+        pulse * envelope * self.peak
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceVisual {
     Present,
@@ -305,7 +331,7 @@ enum PresenceVisual {
 #[derive(Clone, Copy)]
 struct IdleNudge {
     age: f32,
-    mode: EffectiveMode,
+    level: VisualCueLevel,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -322,8 +348,10 @@ pub struct VisualFrame {
     pub capsule_along: f32,
     /// Optional liquid shimmer sweep position (0.0 = bottom, 1.0 = top)
     pub shimmer: Option<f32>,
-    /// Ambient edge ribbon intensity for Overdue2/Overdue3 (0.0..1.0)
+    /// Ambient or cue-burst edge ribbon intensity (0.0..1.0)
     pub edge_ribbon: f32,
+    /// Tint color used for the full-edge ambient / flash light ribbon
+    pub edge_ribbon_color: Rgb,
     /// Escalation factor (0.0..=1.0) during the final 60s of Golden (22:00..23:00)
     pub finale_urgency: f32,
     /// Remaining fraction (1.0 -> 0.0) of the shrinking golden fuse ribbon
@@ -352,6 +380,7 @@ pub struct Animator {
     last_tone: usize,
     presence: PresenceVisual,
     idle_nudge: Option<IdleNudge>,
+    edge_flash: Option<EdgeFlash>,
     fuse_alpha: f32,
     fuse_ratio: f32,
     peek: Option<PeekAnim>,
@@ -397,11 +426,12 @@ impl Animator {
             last_tone: 0,
             presence: PresenceVisual::Present,
             idle_nudge: None,
+            edge_flash: None,
             fuse_alpha: 0.0,
             fuse_ratio: 1.0,
             peek: None,
             shimmer: None,
-            ripples: Vec::with_capacity(6),
+            ripples: Vec::with_capacity(8),
             embers: Vec::with_capacity(20),
             ember_accum: 0.0,
             nudge_timer: 0.0,
@@ -430,6 +460,7 @@ impl Animator {
 
     fn clear_work_effects(&mut self) {
         self.idle_nudge = None;
+        self.edge_flash = None;
         self.fuse_alpha = 0.0;
         self.fuse_ratio = 1.0;
         self.peek = None;
@@ -461,9 +492,27 @@ impl Animator {
     }
 
     /// Start or restart the cue while the capsule is away.
-    pub fn trigger_idle_nudge(&mut self, mode: EffectiveMode) {
+    pub fn trigger_idle_nudge(&mut self, level: VisualCueLevel) {
         if self.presence == PresenceVisual::Away {
-            self.idle_nudge = Some(IdleNudge { age: 0.0, mode });
+            self.idle_nudge = Some(IdleNudge { age: 0.0, level });
+        }
+    }
+
+    /// Visual feedback when a rest countdown completes naturally.
+    /// In Enhanced mode this compensates for an unheard RestDone chime with
+    /// multi-beat sky-blue waves, a capsule peek, and a full-edge wash.
+    pub fn trigger_rest_done(&mut self, level: VisualCueLevel) {
+        if self.presence != PresenceVisual::Present {
+            return;
+        }
+        if level.is_enhanced() {
+            self.start_peek(20.0, 2.5, 0.0);
+            self.spawn_ripple_burst(2, 0.62, Palette::BLUE.glow, 166.0, 345.0, 0.84, 2.0);
+            self.start_edge_flash(Palette::BLUE.glow, 0.78, 2.2, 2);
+            self.start_shimmer(1.5, true);
+        } else {
+            self.spawn_ripple(Palette::BLUE.glow, 90.0, 185.0, 0.34, 1.8);
+            self.start_shimmer(1.1, false);
         }
     }
 
@@ -487,115 +536,161 @@ impl Animator {
         self.patrol_cooldown = 6.0;
     }
 
-    pub fn trigger_milestone(&mut self, index: usize, mode: EffectiveMode) {
+    pub fn trigger_milestone(&mut self, index: usize, level: VisualCueLevel) {
         if self.presence != PresenceVisual::Present {
             return;
         }
-        let silent = mode == EffectiveMode::SilentVisual;
-        let boost = if silent { 1.35 } else { 0.92 };
+        let enhanced = level.is_enhanced();
         match index {
             MILESTONE_GOLDEN_ENTER => {
                 // 17m: entering golden double-points window
-                self.start_peek(11.0 * boost, 2.3, 0.0);
-                self.spawn_ripple(
-                    Palette::GOLD.glow,
-                    92.0 * boost,
-                    195.0 * boost,
-                    if silent { 0.62 } else { 0.36 },
-                    2.2,
-                );
-                self.start_shimmer(1.1, false);
+                if enhanced {
+                    self.start_peek(21.0, 2.9, 0.0);
+                    self.spawn_ripple_burst(2, 0.72, Palette::GOLD.glow, 158.0, 315.0, 0.78, 2.2);
+                    self.start_edge_flash(Palette::GOLD.glow, 0.72, 2.4, 2);
+                    self.start_shimmer(1.4, true);
+                } else {
+                    self.start_peek(10.0, 2.3, 0.0);
+                    self.spawn_ripple(Palette::GOLD.glow, 86.0, 184.0, 0.36, 2.2);
+                    self.start_shimmer(1.1, false);
+                }
             }
             MILESTONE_OPTIMAL => {
                 // 20m: optimal rest point
-                self.start_peek(13.5 * boost, 2.6, 0.0);
-                self.spawn_ripple(
-                    Palette::GOLD.glow,
-                    112.0 * boost,
-                    225.0 * boost,
-                    if silent { 0.72 } else { 0.44 },
-                    2.4,
-                );
-                self.start_shimmer(1.3, false);
+                if enhanced {
+                    self.start_peek(26.0, 3.2, 0.0);
+                    self.spawn_ripple_burst(3, 0.68, Palette::GOLD.glow, 174.0, 355.0, 0.88, 2.2);
+                    self.start_edge_flash(Palette::GOLD.glow, 0.85, 3.0, 3);
+                    self.start_shimmer(1.6, true);
+                    for _ in 0..3 {
+                        self.spawn_golden_ember(0.2, true);
+                    }
+                } else {
+                    self.start_peek(12.5, 2.6, 0.0);
+                    self.spawn_ripple(Palette::GOLD.glow, 104.0, 210.0, 0.44, 2.4);
+                    self.start_shimmer(1.3, false);
+                }
             }
             MILESTONE_GOLDEN_LAST_MIN => {
                 // 22m: Last Call — 60s left for double points!
-                self.start_peek(16.0 * boost, 2.6, 2.8 * boost);
-                self.spawn_ripple(
-                    Palette::AMBER.glow,
-                    128.0 * boost,
-                    248.0 * boost,
-                    if silent { 0.78 } else { 0.52 },
-                    2.5,
-                );
-                self.start_shimmer(1.35, true);
-                for _ in 0..3 {
-                    self.spawn_golden_ember(0.25, silent);
+                if enhanced {
+                    self.start_peek(28.0, 3.1, 4.5);
+                    self.spawn_ripple_burst(3, 0.62, Palette::AMBER.glow, 182.0, 380.0, 0.94, 2.2);
+                    self.start_edge_flash(Palette::AMBER.glow, 0.92, 2.9, 3);
+                    self.start_shimmer(1.6, true);
+                    for _ in 0..5 {
+                        self.spawn_golden_ember(0.35, true);
+                    }
+                } else {
+                    self.start_peek(15.0, 2.6, 2.6);
+                    self.spawn_ripple(Palette::AMBER.glow, 118.0, 230.0, 0.52, 2.5);
+                    self.start_shimmer(1.35, true);
+                    for _ in 0..3 {
+                        self.spawn_golden_ember(0.25, false);
+                    }
                 }
             }
             MILESTONE_GOLDEN_LAST_30S => {
                 // 22:30: Final 30s nudge!
-                self.start_peek(15.0 * boost, 2.25, 3.8 * boost);
-                self.spawn_ripple(
-                    Palette::AMBER.glow,
-                    122.0 * boost,
-                    236.0 * boost,
-                    if silent { 0.76 } else { 0.50 },
-                    2.2,
-                );
-                self.start_shimmer(1.0, false);
-                for _ in 0..2 {
-                    self.spawn_golden_ember(0.7, silent);
+                if enhanced {
+                    self.start_peek(25.0, 2.6, 5.2);
+                    self.spawn_ripple_burst(2, 0.58, Palette::AMBER.glow, 176.0, 360.0, 0.90, 2.0);
+                    self.start_edge_flash(Palette::AMBER.glow, 0.88, 2.2, 2);
+                    self.start_shimmer(1.3, true);
+                    for _ in 0..4 {
+                        self.spawn_golden_ember(0.75, true);
+                    }
+                } else {
+                    self.start_peek(14.0, 2.25, 3.5);
+                    self.spawn_ripple(Palette::AMBER.glow, 112.0, 218.0, 0.50, 2.2);
+                    self.start_shimmer(1.0, false);
+                    for _ in 0..2 {
+                        self.spawn_golden_ember(0.7, false);
+                    }
                 }
             }
             MILESTONE_OVERDUE => {
                 // 23m: overdue begins
-                self.start_peek(13.0 * boost, 2.5, if silent { 2.5 } else { 1.2 });
-                self.spawn_ripple(
-                    Palette::RED.glow,
-                    108.0 * boost,
-                    215.0 * boost,
-                    if silent { 0.68 } else { 0.42 },
-                    2.3,
-                );
+                if enhanced {
+                    self.start_peek(26.0, 3.1, 4.0);
+                    self.spawn_ripple_burst(3, 0.68, Palette::RED.glow, 178.0, 365.0, 0.90, 2.2);
+                    self.start_edge_flash(Palette::RED.glow, 0.88, 3.0, 3);
+                    self.start_shimmer(1.5, true);
+                    for _ in 0..4 {
+                        self.spawn_ember(WorkPhase::Overdue1, 0.25, true);
+                    }
+                } else {
+                    self.start_peek(12.0, 2.5, 1.2);
+                    self.spawn_ripple(Palette::RED.glow, 100.0, 200.0, 0.42, 2.3);
+                }
             }
             MILESTONE_BEDTIME_WINDDOWN => {
                 // 30m before bedtime: soft moonlit entrance
-                self.start_peek(10.0 * boost, 2.6, 0.0);
-                self.spawn_ripple(
-                    Palette::TWILIGHT.glow,
-                    98.0 * boost,
-                    210.0 * boost,
-                    if silent { 0.62 } else { 0.38 },
-                    2.6,
-                );
-                self.start_shimmer(1.3, false);
+                if enhanced {
+                    self.start_peek(19.0, 3.2, 0.0);
+                    self.spawn_ripple_burst(
+                        2,
+                        0.90,
+                        Palette::TWILIGHT.glow,
+                        158.0,
+                        325.0,
+                        0.76,
+                        2.6,
+                    );
+                    self.start_edge_flash(Palette::TWILIGHT.glow, 0.68, 3.0, 2);
+                    self.start_shimmer(1.5, false);
+                } else {
+                    self.start_peek(9.5, 2.6, 0.0);
+                    self.spawn_ripple(Palette::TWILIGHT.glow, 92.0, 196.0, 0.38, 2.6);
+                    self.start_shimmer(1.3, false);
+                }
             }
             MILESTONE_BEDTIME_LAST_CALL => {
                 // 5m before bedtime: calm twilight runway begins
-                self.start_peek(13.0 * boost, 2.8, 0.0);
-                self.spawn_ripple(
-                    Palette::TWILIGHT.glow,
-                    122.0 * boost,
-                    245.0 * boost,
-                    if silent { 0.72 } else { 0.48 },
-                    2.8,
-                );
-                self.start_shimmer(1.5, true);
-                for _ in 0..2 {
-                    self.spawn_twilight_ember(0.4, silent);
+                if enhanced {
+                    self.start_peek(24.0, 3.5, 0.0);
+                    self.spawn_ripple_burst(
+                        3,
+                        0.85,
+                        Palette::TWILIGHT.glow,
+                        174.0,
+                        360.0,
+                        0.86,
+                        2.6,
+                    );
+                    self.start_edge_flash(Palette::TWILIGHT.glow, 0.82, 3.5, 3);
+                    self.start_shimmer(1.7, true);
+                    for _ in 0..4 {
+                        self.spawn_twilight_ember(0.45, true);
+                    }
+                } else {
+                    self.start_peek(12.0, 2.8, 0.0);
+                    self.spawn_ripple(Palette::TWILIGHT.glow, 114.0, 228.0, 0.48, 2.8);
+                    self.start_shimmer(1.5, true);
+                    for _ in 0..2 {
+                        self.spawn_twilight_ember(0.4, false);
+                    }
                 }
             }
             MILESTONE_BEDTIME_OVERDUE => {
                 // Past bedtime snooze pulse
-                self.spawn_ripple(
-                    Palette::MIDNIGHT.glow,
-                    126.0 * boost,
-                    250.0 * boost,
-                    if silent { 0.68 } else { 0.46 },
-                    2.7,
-                );
-                self.start_shimmer(1.4, false);
+                if enhanced {
+                    self.start_peek(18.0, 3.0, 0.0);
+                    self.spawn_ripple_burst(
+                        2,
+                        0.85,
+                        Palette::MIDNIGHT.glow,
+                        172.0,
+                        355.0,
+                        0.84,
+                        2.6,
+                    );
+                    self.start_edge_flash(Palette::MIDNIGHT.glow, 0.80, 3.0, 2);
+                    self.start_shimmer(1.6, true);
+                } else {
+                    self.spawn_ripple(Palette::MIDNIGHT.glow, 118.0, 232.0, 0.46, 2.7);
+                    self.start_shimmer(1.4, false);
+                }
             }
             _ => (),
         }
@@ -644,6 +739,7 @@ impl Animator {
             || self.fuse_alpha > 0.005
             || self.peek.is_some()
             || self.shimmer.is_some()
+            || self.edge_flash.is_some()
             || !self.ripples.is_empty()
             || !self.embers.is_empty()
             || self.base_inward > 0.05
@@ -658,7 +754,7 @@ impl Animator {
         &mut self,
         dt: f32,
         worked: u64,
-        mode: EffectiveMode,
+        level: VisualCueLevel,
         hovered: bool,
         cursor_near: bool,
         dragging: bool,
@@ -668,7 +764,7 @@ impl Animator {
         self.step_with_bedtime(
             dt,
             worked,
-            mode,
+            level,
             hovered,
             cursor_near,
             dragging,
@@ -683,7 +779,7 @@ impl Animator {
         &mut self,
         dt: f32,
         worked: u64,
-        mode: EffectiveMode,
+        level: VisualCueLevel,
         hovered: bool,
         cursor_near: bool,
         dragging: bool,
@@ -708,7 +804,7 @@ impl Animator {
         let worked_f = worked as f32 + self.subsec_accum;
 
         let phase = WorkPhase::from_worked(worked);
-        let silent = mode == EffectiveMode::SilentVisual;
+        let enhanced = level.is_enhanced();
         let bedtime_takeover = matches!(
             bedtime,
             BedtimeVisual::LastCall { .. } | BedtimeVisual::PastBedtime { .. }
@@ -801,8 +897,8 @@ impl Animator {
         } else if !hovered {
             let target_base_inward = match bedtime {
                 BedtimeVisual::LastCall { .. } => {
-                    let base = if silent { 1.8 } else { 1.2 }
-                        + (if silent { 4.2 } else { 3.0 }) * smoothstep(finale_urgency);
+                    let base = if enhanced { 2.2 } else { 1.2 }
+                        + (if enhanced { 5.2 } else { 3.0 }) * smoothstep(finale_urgency);
                     let bob = if cursor_near {
                         0.0
                     } else {
@@ -811,7 +907,8 @@ impl Animator {
                     (base + bob).max(0.0)
                 }
                 BedtimeVisual::PastBedtime { intensity, .. } => {
-                    let base = (if silent { 5.0 } else { 3.5 }) + intensity.clamp(0.0, 1.0) * 4.5;
+                    let base =
+                        (if enhanced { 6.0 } else { 3.5 }) + intensity.clamp(0.0, 1.0) * 4.5;
                     let bob = if cursor_near {
                         0.0
                     } else {
@@ -824,8 +921,8 @@ impl Animator {
                     WorkPhase::Golden => {
                         if in_golden_finale {
                             // Gently leans out from the edge during the final 60s ("I'm waiting for your click!")
-                            let base = if silent { 2.2 } else { 1.6 }
-                                + (if silent { 5.2 } else { 3.8 }) * smoothstep(finale_urgency);
+                            let base = if enhanced { 2.8 } else { 1.6 }
+                                + (if enhanced { 6.4 } else { 3.8 }) * smoothstep(finale_urgency);
                             let bob = if cursor_near {
                                 0.0
                             } else {
@@ -837,7 +934,7 @@ impl Animator {
                         }
                     }
                     WorkPhase::Overdue2 => {
-                        let base = if silent { 8.0 } else { 5.5 };
+                        let base = if enhanced { 9.5 } else { 5.5 };
                         let bob = if cursor_near {
                             0.0
                         } else {
@@ -847,7 +944,7 @@ impl Animator {
                     }
                     WorkPhase::Overdue3 => {
                         // Bold unmistakable presence: floats noticeably inward & gently bobs
-                        let base = if silent { 16.0 } else { 12.0 } + insistence * 12.0;
+                        let base = if enhanced { 17.5 } else { 12.0 } + insistence * 12.0;
                         let bob = if cursor_near {
                             0.0
                         } else {
@@ -866,34 +963,55 @@ impl Animator {
             match bedtime {
                 BedtimeVisual::PastBedtime { intensity, .. } => {
                     self.nudge_timer += dt;
-                    let interval = if silent { 38.0 } else { 52.0 };
+                    let interval = if enhanced { 34.0 } else { 52.0 };
                     if self.nudge_timer >= interval && !cursor_near {
                         self.nudge_timer = 0.0;
-                        let boost = if silent { 1.2 } else { 0.95 };
-                        self.spawn_ripple(
-                            Palette::MIDNIGHT.glow,
-                            (104.0 + intensity * 28.0) * boost,
-                            (215.0 + intensity * 45.0) * boost,
-                            if silent { 0.60 } else { 0.38 },
-                            2.7,
-                        );
-                        self.start_shimmer(1.5, false);
+                        if enhanced {
+                            self.spawn_ripple_burst(
+                                2,
+                                0.80,
+                                Palette::MIDNIGHT.glow,
+                                (138.0 + intensity * 28.0).min(176.0),
+                                295.0 + intensity * 55.0,
+                                0.74,
+                                2.6,
+                            );
+                            self.start_edge_flash(
+                                Palette::MIDNIGHT.glow,
+                                (0.64 + intensity * 0.16).min(0.82),
+                                2.6,
+                                2,
+                            );
+                            self.start_shimmer(1.6, true);
+                        } else {
+                            self.spawn_ripple(
+                                Palette::MIDNIGHT.glow,
+                                (104.0 + intensity * 28.0) * 0.95,
+                                (215.0 + intensity * 45.0) * 0.95,
+                                0.38,
+                                2.7,
+                            );
+                            self.start_shimmer(1.5, false);
+                        }
                     }
                 }
                 BedtimeVisual::LastCall { ratio } => {
                     if ratio < 0.2 {
                         self.nudge_timer += dt;
-                        if self.nudge_timer >= 20.0 && !cursor_near {
+                        let interval = if enhanced { 18.0 } else { 20.0 };
+                        if self.nudge_timer >= interval && !cursor_near {
                             self.nudge_timer = 0.0;
-                            let boost = if silent { 1.2 } else { 0.95 };
-                            self.spawn_ripple(
-                                Palette::TWILIGHT.glow.lerp(Palette::MIDNIGHT.glow, finale_urgency),
-                                110.0 * boost,
-                                225.0 * boost,
-                                if silent { 0.62 } else { 0.40 },
-                                2.4,
-                            );
-                            self.start_shimmer(1.3, false);
+                            let color = Palette::TWILIGHT
+                                .glow
+                                .lerp(Palette::MIDNIGHT.glow, finale_urgency);
+                            if enhanced {
+                                self.spawn_ripple_burst(2, 0.72, color, 152.0, 315.0, 0.76, 2.4);
+                                self.start_edge_flash(color, 0.68, 2.4, 2);
+                                self.start_shimmer(1.4, true);
+                            } else {
+                                self.spawn_ripple(color, 104.5, 214.0, 0.40, 2.4);
+                                self.start_shimmer(1.3, false);
+                            }
                         }
                     } else {
                         self.nudge_timer = 0.0;
@@ -904,75 +1022,129 @@ impl Animator {
                         self.nudge_timer += dt;
                         if self.nudge_timer >= 15.0 && !cursor_near {
                             self.nudge_timer = 0.0;
-                            let boost = if silent { 1.25 } else { 0.95 };
-                            self.start_peek(11.0 * boost, 1.9, 2.6 * boost);
-                            self.spawn_ripple(
-                                Palette::AMBER.glow,
-                                116.0 * boost,
-                                228.0 * boost,
-                                if silent { 0.70 } else { 0.46 },
-                                2.0,
-                            );
-                            self.start_shimmer(1.15, true);
-                            for _ in 0..2 {
-                                self.spawn_golden_ember(finale_urgency, silent);
+                            if enhanced {
+                                self.start_peek(18.0, 2.1, 3.8);
+                                self.spawn_ripple_burst(
+                                    2,
+                                    0.52,
+                                    Palette::AMBER.glow,
+                                    164.0,
+                                    335.0,
+                                    0.84,
+                                    2.0,
+                                );
+                                self.start_edge_flash(Palette::AMBER.glow, 0.78, 2.0, 2);
+                                self.start_shimmer(1.3, true);
+                                for _ in 0..3 {
+                                    self.spawn_golden_ember(finale_urgency, true);
+                                }
+                            } else {
+                                self.start_peek(10.5, 1.9, 2.5);
+                                self.spawn_ripple(Palette::AMBER.glow, 110.0, 216.0, 0.46, 2.0);
+                                self.start_shimmer(1.15, true);
+                                for _ in 0..2 {
+                                    self.spawn_golden_ember(finale_urgency, false);
+                                }
                             }
+                        }
+                    }
+                    WorkPhase::Golden if enhanced && worked < GOLDEN_FINALE_START => {
+                        self.nudge_timer += dt;
+                        if self.nudge_timer >= 75.0 && !cursor_near {
+                            self.nudge_timer = 0.0;
+                            self.start_peek(14.0, 2.2, 0.0);
+                            self.spawn_ripple(Palette::GOLD.glow, 142.0, 290.0, 0.68, 2.2);
+                            self.start_edge_flash(Palette::GOLD.glow, 0.52, 1.8, 1);
+                            self.start_shimmer(1.25, false);
                         }
                     }
                     WorkPhase::Overdue1 => {
                         self.nudge_timer += dt;
-                        let interval = if silent { 110.0 } else { 160.0 };
+                        let interval = if enhanced { 65.0 } else { 160.0 };
                         if self.nudge_timer >= interval {
                             self.nudge_timer = 0.0;
-                            let boost = if silent { 1.25 } else { 0.9 };
-                            self.start_peek(11.0 * boost, 2.3, 1.2);
-                            self.spawn_ripple(
-                                Palette::RED.glow,
-                                88.0 * boost,
-                                185.0 * boost,
-                                if silent { 0.52 } else { 0.30 },
-                                2.1,
-                            );
+                            if enhanced {
+                                self.start_peek(20.0, 2.5, 2.5);
+                                self.spawn_ripple_burst(
+                                    2,
+                                    0.65,
+                                    Palette::RED.glow,
+                                    156.0,
+                                    320.0,
+                                    0.78,
+                                    2.1,
+                                );
+                                self.start_edge_flash(Palette::RED.glow, 0.68, 2.2, 2);
+                                self.start_shimmer(1.3, true);
+                            } else {
+                                self.start_peek(9.9, 2.3, 1.2);
+                                self.spawn_ripple(Palette::RED.glow, 79.0, 166.5, 0.30, 2.1);
+                            }
                         }
                     }
                     WorkPhase::Overdue2 => {
                         self.nudge_timer += dt;
-                        let interval = if silent { 46.0 } else { 68.0 };
+                        let interval = if enhanced { 36.0 } else { 68.0 };
                         if self.nudge_timer >= interval {
                             self.nudge_timer = 0.0;
-                            let boost = if silent { 1.25 } else { 1.0 };
-                            self.start_peek(16.0 * boost, 2.4, 3.8 * boost);
-                            self.spawn_ripple(
-                                Palette::RED.glow,
-                                112.0 * boost,
-                                230.0 * boost,
-                                if silent { 0.65 } else { 0.44 },
-                                2.3,
-                            );
-                            self.start_shimmer(1.1, false);
+                            if enhanced {
+                                self.start_peek(24.0, 2.6, 4.8);
+                                self.spawn_ripple_burst(
+                                    2,
+                                    0.60,
+                                    Palette::RED.glow,
+                                    168.0,
+                                    345.0,
+                                    0.84,
+                                    2.2,
+                                );
+                                self.start_edge_flash(Palette::RED.glow, 0.80, 2.2, 2);
+                                self.start_shimmer(1.3, true);
+                            } else {
+                                self.start_peek(16.0, 2.4, 3.8);
+                                self.spawn_ripple(Palette::RED.glow, 112.0, 230.0, 0.44, 2.3);
+                                self.start_shimmer(1.1, false);
+                            }
                         }
                     }
                     WorkPhase::Overdue3 => {
                         self.nudge_timer += dt;
                         // Cheeky & persistent every ~18..28s (faster as insistence grows)
-                        let base_interval = if silent { 20.0 } else { 27.0 };
+                        let base_interval = if enhanced { 19.0 } else { 27.0 };
                         let interval = (base_interval - insistence * 7.0).max(12.0);
                         if self.nudge_timer >= interval && !cursor_near {
                             self.nudge_timer = 0.0;
-                            let boost = if silent { 1.2 } else { 1.0 };
-                            let lunge = (22.0 + insistence * 16.0) * boost;
-                            self.start_peek(lunge, 2.5, (5.5 + insistence * 3.5) * boost);
-                            self.spawn_ripple(
-                                Palette::RED.glow,
-                                (132.0 + insistence * 24.0) * boost,
-                                (255.0 + insistence * 45.0) * boost,
-                                if silent { 0.78 } else { 0.58 },
-                                2.4,
-                            );
-                            self.start_shimmer(1.4, true);
-                            // Burst a tiny celebratory cluster of luminous embers on lunge
-                            for _ in 0..3 {
-                                self.spawn_ember(phase, insistence, silent);
+                            if enhanced {
+                                let lunge = (24.0 + insistence * 16.0) * 1.18;
+                                self.start_peek(lunge, 2.6, (6.0 + insistence * 3.5) * 1.15);
+                                self.spawn_ripple_burst(
+                                    2,
+                                    0.55,
+                                    Palette::RED.glow,
+                                    (160.0 + insistence * 22.0).min(184.0),
+                                    330.0 + insistence * 55.0,
+                                    0.90,
+                                    2.3,
+                                );
+                                self.start_edge_flash(Palette::RED.glow, 0.90, 2.2, 2);
+                                self.start_shimmer(1.5, true);
+                                for _ in 0..4 {
+                                    self.spawn_ember(phase, insistence, true);
+                                }
+                            } else {
+                                let lunge = 22.0 + insistence * 16.0;
+                                self.start_peek(lunge, 2.5, 5.5 + insistence * 3.5);
+                                self.spawn_ripple(
+                                    Palette::RED.glow,
+                                    132.0 + insistence * 24.0,
+                                    255.0 + insistence * 45.0,
+                                    0.58,
+                                    2.4,
+                                );
+                                self.start_shimmer(1.4, true);
+                                for _ in 0..3 {
+                                    self.spawn_ember(phase, insistence, false);
+                                }
                             }
                         }
                     }
@@ -1082,12 +1254,12 @@ impl Animator {
                 !bedtime_takeover && phase == WorkPhase::Golden && worked >= GOLDEN_FINAL_30_START;
             let bedtime_embers = match bedtime {
                 BedtimeVisual::LastCall { ratio } if ratio < 0.25 => Some((
-                    if silent { 0.85 } else { 0.55 },
+                    if enhanced { 0.90 } else { 0.55 },
                     3usize,
                     finale_urgency,
                 )),
                 BedtimeVisual::PastBedtime { intensity, .. } => Some((
-                    (0.55 + intensity * 0.75) * if silent { 1.2 } else { 1.0 },
+                    (0.55 + intensity * 0.75) * if enhanced { 1.25 } else { 1.0 },
                     5usize,
                     0.5 + 0.5 * intensity,
                 )),
@@ -1099,9 +1271,11 @@ impl Animator {
                 (0.0, 0)
             } else {
                 let rate = match phase {
-                    WorkPhase::Golden if golden_final_30 => if silent { 1.15 } else { 0.72 },
-                    WorkPhase::Overdue2 => if silent { 1.15 } else { 0.75 },
-                    WorkPhase::Overdue3 => (2.6 + insistence * 2.4) * if silent { 1.25 } else { 1.0 },
+                    WorkPhase::Golden if golden_final_30 => if enhanced { 1.25 } else { 0.72 },
+                    WorkPhase::Overdue2 => if enhanced { 1.25 } else { 0.75 },
+                    WorkPhase::Overdue3 => {
+                        (2.6 + insistence * 2.4) * if enhanced { 1.25 } else { 1.0 }
+                    }
                     _ => 0.0,
                 };
                 let max_e = match phase {
@@ -1118,11 +1292,11 @@ impl Animator {
                     self.ember_accum -= 1.0;
                     if self.embers.len() < max_embers {
                         if let Some((_, _, depth)) = bedtime_embers {
-                            self.spawn_twilight_ember(depth, silent);
+                            self.spawn_twilight_ember(depth, enhanced);
                         } else if golden_final_30 {
-                            self.spawn_golden_ember(finale_urgency, silent);
+                            self.spawn_golden_ember(finale_urgency, enhanced);
                         } else {
-                            self.spawn_ember(phase, insistence, silent);
+                            self.spawn_ember(phase, insistence, enhanced);
                         }
                     }
                 }
@@ -1141,19 +1315,19 @@ impl Animator {
         self.embers.retain(|e| e.age < e.life);
 
         // Compute breathing glow level
-        let silent_glow_mult = if silent { 1.28 } else { 1.0 };
+        let enhanced_glow_mult = if enhanced { 1.32 } else { 1.0 };
         let breath = match bedtime {
             BedtimeVisual::LastCall { .. } => {
                 let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.24 + (0.44 + 0.18 * finale_urgency) * wave) * silent_glow_mult
+                (0.24 + (0.44 + 0.18 * finale_urgency) * wave) * enhanced_glow_mult
             }
             BedtimeVisual::PastBedtime { intensity, .. } => {
                 let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.28 + 0.16 * intensity + 0.42 * wave) * silent_glow_mult
+                (0.28 + 0.16 * intensity + 0.42 * wave) * enhanced_glow_mult
             }
             BedtimeVisual::WindDown if phase == WorkPhase::Work => {
                 let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.10 + 0.22 * wave) * silent_glow_mult
+                (0.10 + 0.22 * wave) * enhanced_glow_mult
             }
             _ => match phase {
                 WorkPhase::Work => 0.0,
@@ -1162,22 +1336,22 @@ impl Animator {
                     let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
                     let base = 0.24 + 0.18 * finale_urgency;
                     let amp = 0.52 + 0.24 * finale_urgency;
-                    (base + amp * wave) * silent_glow_mult
+                    (base + amp * wave) * enhanced_glow_mult
                 }
                 WorkPhase::Overdue1 => {
                     // 3.1s deeper crimson breath
                     let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                    (0.32 + 0.56 * wave) * silent_glow_mult
+                    (0.32 + 0.56 * wave) * enhanced_glow_mult
                 }
                 WorkPhase::Overdue2 => {
                     // Heartbeat lub-dub over 2.3s
                     let hb = heartbeat_wave(self.breath_phase);
-                    (0.36 + 0.68 * hb) * silent_glow_mult
+                    (0.36 + 0.68 * hb) * enhanced_glow_mult
                 }
                 WorkPhase::Overdue3 => {
                     // Lively emphatic double-pulse over 1.75s..1.45s
                     let hb = heartbeat_wave(self.breath_phase);
-                    (0.55 + (0.65 + insistence * 0.25) * hb) * silent_glow_mult
+                    (0.55 + (0.65 + insistence * 0.25) * hb) * enhanced_glow_mult
                 }
             },
         };
@@ -1185,22 +1359,48 @@ impl Animator {
         let hover_boost = ease_out_cubic(self.hover_t);
         let glow_level = (breath + hover_boost * 0.28).min(1.5);
 
-        let edge_ribbon = match bedtime {
+        let (flash_level, flash_color) = if let Some(mut flash) = self.edge_flash {
+            flash.age += dt;
+            if flash.age >= flash.duration {
+                self.edge_flash = None;
+                (0.0, palette.glow)
+            } else {
+                let level = flash.sample();
+                self.edge_flash = Some(flash);
+                (level, flash.color)
+            }
+        } else {
+            (0.0, palette.glow)
+        };
+
+        let ambient_ribbon = match bedtime {
             BedtimeVisual::PastBedtime { intensity, .. } => {
                 let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                ((0.16 + intensity * 0.24) + 0.10 * wave) * if silent { 1.2 } else { 1.0 }
+                ((0.16 + intensity * 0.24) + 0.10 * wave) * if enhanced { 1.25 } else { 1.0 }
             }
             BedtimeVisual::LastCall { .. } => 0.0,
             _ => match phase {
-                WorkPhase::Overdue2 => (0.14 + 0.12 * heartbeat_wave(self.breath_phase)) * if silent { 1.3 } else { 1.0 },
+                WorkPhase::Overdue1 if enhanced => {
+                    let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
+                    0.08 + 0.07 * wave
+                }
+                WorkPhase::Overdue2 => {
+                    (0.14 + 0.12 * heartbeat_wave(self.breath_phase))
+                        * if enhanced { 1.35 } else { 1.0 }
+                }
                 WorkPhase::Overdue3 => {
                     let pulse = 0.5 + 0.5 * (self.clock * TAU / 2.8).sin();
-                    ((0.30 + insistence * 0.28) + 0.24 * pulse) * if silent { 1.25 } else { 1.0 }
+                    ((0.30 + insistence * 0.28) + 0.24 * pulse) * if enhanced { 1.28 } else { 1.0 }
                 }
                 _ => 0.0,
             },
         }
         .min(0.95);
+        let (edge_ribbon, edge_ribbon_color) = if flash_level > ambient_ribbon {
+            (flash_level.min(0.95), flash_color)
+        } else {
+            (ambient_ribbon, palette.glow)
+        };
 
         let capsule_inward = if dragging {
             0.0
@@ -1219,7 +1419,7 @@ impl Animator {
             _ => (worked as f32 / LIMIT as f32).clamp(0.0, 1.0),
         };
 
-        let golden_fuse_alpha = ease_out_cubic(self.fuse_alpha) * if silent { 1.15 } else { 1.0 };
+        let golden_fuse_alpha = ease_out_cubic(self.fuse_alpha) * if enhanced { 1.15 } else { 1.0 };
         let aura_visible = !dragging
             && (glow_level > 0.02
                 || !self.ripples.is_empty()
@@ -1237,6 +1437,7 @@ impl Animator {
             capsule_along,
             shimmer,
             edge_ribbon,
+            edge_ribbon_color,
             finale_urgency,
             golden_fuse_ratio: self.fuse_ratio,
             golden_fuse_alpha: golden_fuse_alpha.min(1.15),
@@ -1259,15 +1460,17 @@ impl Animator {
         let mut shimmer = self.advance_shimmer(dt);
         let mut glow = 0.0;
         let mut peek_target = 0.0;
+        let mut edge_ribbon = 0.0;
+        let mut edge_ribbon_color = palette.glow;
         let returning = self.presence == PresenceVisual::Returning;
         self.ripples.clear();
 
         if let Some(nudge) = &mut self.idle_nudge {
             nudge.age += dt;
-            let silent = nudge.mode == EffectiveMode::SilentVisual;
+            let enhanced = nudge.level.is_enhanced();
             // Leave a gap between the capsule flashes; the wider edge waves can
             // still trail softly behind each new wavefront.
-            let (starts, wave_duration, flash_duration): (&[f32], f32, f32) = if silent {
+            let (starts, wave_duration, flash_duration): (&[f32], f32, f32) = if enhanced {
                 (&[0.0, 1.1, 2.2], 1.6, 0.95)
             } else {
                 (&[0.0], 2.0, 1.6)
@@ -1280,9 +1483,9 @@ impl Animator {
                     self.ripples.push(Ripple {
                         age,
                         duration: wave_duration,
-                        max_inward: if silent { 178.0 } else { 104.0 },
-                        max_along: if silent { 335.0 } else { 208.0 },
-                        intensity: if silent { 0.98 } else { 0.47 },
+                        max_inward: if enhanced { 178.0 } else { 104.0 },
+                        max_along: if enhanced { 335.0 } else { 208.0 },
+                        intensity: if enhanced { 0.98 } else { 0.47 },
                         color: amber.glow,
                         origin_along_offset: 0.0,
                     });
@@ -1292,10 +1495,14 @@ impl Animator {
                     pulse = pulse.max(beat);
                 }
             }
-            palette = palette.lerp(amber, pulse * if silent { 0.90 } else { 0.42 });
-            glow = pulse * if silent { 1.12 } else { 0.43 };
-            peek_target = pulse * if silent { 32.0 } else { 12.0 };
-            if !silent && nudge.age < flash_duration {
+            palette = palette.lerp(amber, pulse * if enhanced { 0.90 } else { 0.42 });
+            glow = pulse * if enhanced { 1.12 } else { 0.43 };
+            peek_target = pulse * if enhanced { 32.0 } else { 12.0 };
+            if enhanced {
+                edge_ribbon = pulse * 0.72;
+                edge_ribbon_color = amber.glow;
+            }
+            if !enhanced && nudge.age < flash_duration {
                 shimmer = Some(ease_in_out_cubic(nudge.age / flash_duration));
             }
             if cursor_near {
@@ -1339,14 +1546,16 @@ impl Animator {
             capsule_inward: self.peek_inward,
             capsule_along: 0.0,
             shimmer,
-            edge_ribbon: 0.0,
+            edge_ribbon,
+            edge_ribbon_color,
             finale_urgency: 0.0,
             golden_fuse_ratio: 1.0,
             golden_fuse_alpha: 0.0,
             hover_t: hover_boost,
             hover_boost,
             insistence: 0.0,
-            aura_visible: !dragging && (glow_level > 0.02 || !self.ripples.is_empty()),
+            aura_visible: !dragging
+                && (glow_level > 0.02 || edge_ribbon > 0.01 || !self.ripples.is_empty()),
         }
     }
 
@@ -1403,6 +1612,16 @@ impl Animator {
         });
     }
 
+    fn start_edge_flash(&mut self, color: Rgb, peak: f32, duration: f32, beats: u8) {
+        self.edge_flash = Some(EdgeFlash {
+            age: 0.0,
+            duration,
+            peak,
+            beats: beats.max(1),
+            color,
+        });
+    }
+
     fn spawn_ripple(
         &mut self,
         color: Rgb,
@@ -1411,11 +1630,23 @@ impl Animator {
         intensity: f32,
         duration: f32,
     ) {
-        if self.ripples.len() >= 4 {
+        self.spawn_delayed_ripple(0.0, color, max_inward, max_along, intensity, duration);
+    }
+
+    fn spawn_delayed_ripple(
+        &mut self,
+        delay: f32,
+        color: Rgb,
+        max_inward: f32,
+        max_along: f32,
+        intensity: f32,
+        duration: f32,
+    ) {
+        if self.ripples.len() >= 8 {
             self.ripples.remove(0);
         }
         self.ripples.push(Ripple {
-            age: 0.0,
+            age: -delay.max(0.0),
             duration,
             max_inward,
             max_along,
@@ -1423,6 +1654,30 @@ impl Animator {
             color,
             origin_along_offset: self.patrol_current,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ripple_burst(
+        &mut self,
+        beats: u8,
+        spacing: f32,
+        color: Rgb,
+        max_inward: f32,
+        max_along: f32,
+        intensity: f32,
+        duration: f32,
+    ) {
+        for beat in 0..beats.max(1) {
+            let decay = 1.0 - 0.05 * beat as f32;
+            self.spawn_delayed_ripple(
+                beat as f32 * spacing,
+                color,
+                max_inward,
+                max_along,
+                intensity * decay,
+                duration,
+            );
+        }
     }
 
     fn spawn_ember(&mut self, phase: WorkPhase, insistence: f32, silent: bool) {
@@ -1594,17 +1849,179 @@ mod tests {
         assert!(anim.needs_high_fps(300, true, false));
         assert!(anim.needs_high_fps(1020, false, false));
 
-        anim.trigger_milestone(0, EffectiveMode::SilentVisual);
+        anim.trigger_milestone(0, VisualCueLevel::Enhanced);
         assert!(!anim.ripples().is_empty());
-        let frame = anim.step(0.08, 1020, EffectiveMode::SilentVisual, false, false, false, -200.0, 200.0);
+        let frame = anim.step(
+            0.08,
+            1020,
+            VisualCueLevel::Enhanced,
+            false,
+            false,
+            false,
+            -200.0,
+            200.0,
+        );
         assert!(frame.capsule_inward > 0.0);
         assert!(frame.aura_visible);
     }
 
     #[test]
+    fn enhanced_milestones_deliver_multi_beat_waves_and_full_edge_wash() {
+        const DT: f32 = 0.05;
+        let run_milestone = |index: usize, worked: u64, level: VisualCueLevel| {
+            let mut anim = Animator::new();
+            anim.trigger_milestone(index, level);
+            let queued_beats = anim.ripples().len();
+            // Delayed beats must have zero alpha before they begin.
+            if queued_beats > 1 {
+                assert_eq!(anim.ripples().last().unwrap().alpha(), 0.0);
+            }
+            let (mut peak_alpha, mut peak_reach, mut peak_peek, mut peak_ribbon) =
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            for _ in 0..100 {
+                let frame = anim.step(DT, worked, level, false, false, false, -180.0, 180.0);
+                peak_peek = peak_peek.max(frame.capsule_inward);
+                peak_ribbon = peak_ribbon.max(frame.edge_ribbon);
+                for wave in anim.ripples() {
+                    if wave.age > 0.0 {
+                        peak_alpha = peak_alpha.max(wave.alpha());
+                        peak_reach = peak_reach.max(wave.radius_along());
+                    }
+                }
+            }
+            (queued_beats, peak_alpha, peak_reach, peak_peek, peak_ribbon)
+        };
+
+        for (index, worked) in [
+            (MILESTONE_GOLDEN_ENTER, 1020),
+            (MILESTONE_OPTIMAL, 1200),
+            (MILESTONE_GOLDEN_LAST_MIN, 1320),
+            (MILESTONE_OVERDUE, 1381),
+            (MILESTONE_BEDTIME_LAST_CALL, 300),
+        ] {
+            let (std_beats, std_alpha, std_reach, std_peek, std_ribbon) =
+                run_milestone(index, worked, VisualCueLevel::Standard);
+            let (enh_beats, enh_alpha, enh_reach, enh_peek, enh_ribbon) =
+                run_milestone(index, worked, VisualCueLevel::Enhanced);
+            assert_eq!(std_beats, 1, "standard milestone {index} should emit 1 beat");
+            assert!(
+                enh_beats >= 2,
+                "enhanced milestone {index} should emit multi-beat burst"
+            );
+            assert!(enh_alpha > std_alpha * 1.5);
+            assert!(enh_reach > std_reach * 1.4);
+            assert!(enh_peek > std_peek * 1.5);
+            assert!(enh_ribbon > 0.60 && enh_ribbon > std_ribbon + 0.4);
+        }
+    }
+
+    #[test]
+    fn rest_done_compensates_visually_when_enhanced_and_respects_away() {
+        let mut away_anim = Animator::new();
+        away_anim.set_away(true);
+        away_anim.trigger_rest_done(VisualCueLevel::Enhanced);
+        assert!(away_anim.ripples().is_empty());
+
+        let mut anim = Animator::new();
+        anim.trigger_rest_done(VisualCueLevel::Enhanced);
+        assert_eq!(anim.ripples().len(), 2);
+        assert!(anim.needs_high_fps(0, false, false));
+
+        let (mut peak_peek, mut peak_ribbon, mut peak_alpha) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut steps = 0;
+        while anim.needs_high_fps(0, false, false) && steps < 120 {
+            let frame = anim.step(
+                0.05,
+                0,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            peak_peek = peak_peek.max(frame.capsule_inward);
+            peak_ribbon = peak_ribbon.max(frame.edge_ribbon);
+            for wave in anim.ripples() {
+                peak_alpha = peak_alpha.max(wave.alpha());
+            }
+            steps += 1;
+        }
+        assert!(peak_peek > 14.0);
+        assert!(peak_ribbon > 0.60);
+        assert!(peak_alpha > 0.45);
+        assert!(!anim.needs_high_fps(0, false, false));
+    }
+
+    #[test]
+    fn enhanced_mode_fills_golden_and_overdue1_periodic_blind_spots() {
+        // Mid-Golden (19:00): Enhanced emits a periodic pulse around 75s, Standard stays quiet.
+        let mut std_anim = Animator::new();
+        let mut enh_anim = Animator::new();
+        let (mut std_fired, mut enh_fired) = (false, false);
+        for _ in 0..800 {
+            std_anim.step(
+                0.10,
+                1140,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            enh_anim.step(
+                0.10,
+                1140,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            std_fired |= !std_anim.ripples().is_empty();
+            enh_fired |= !enh_anim.ripples().is_empty();
+        }
+        assert!(!std_fired);
+        assert!(enh_fired);
+
+        // Overdue1 (25:00): Enhanced fires a multi-beat pulse within 70s, while Standard waits 160s.
+        let mut std_ov = Animator::new();
+        let mut enh_ov = Animator::new();
+        let (mut std_ov_fired, mut enh_ov_beats) = (false, 0usize);
+        for _ in 0..700 {
+            std_ov.step(
+                0.10,
+                1500,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            enh_ov.step(
+                0.10,
+                1500,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            std_ov_fired |= !std_ov.ripples().is_empty();
+            enh_ov_beats = enh_ov_beats.max(enh_ov.ripples().len());
+        }
+        assert!(!std_ov_fired);
+        assert_eq!(enh_ov_beats, 2);
+    }
+
+    #[test]
     fn away_crossfades_then_stays_still_despite_overdue_or_bedtime() {
         let mut anim = Animator::new();
-        let mode = EffectiveMode::SilentVisual;
+        let mode = VisualCueLevel::Enhanced;
         let overdue = 3000;
         let last_call = BedtimeVisual::LastCall { ratio: 0.1 };
         let mut before = anim.step(0.05, overdue, mode, false, false, false, -180.0, 180.0);
@@ -1651,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_idle_nudge_has_three_wider_brighter_waves_and_larger_peeks() {
+    fn enhanced_idle_nudge_has_three_wider_brighter_waves_edge_wash_and_larger_peeks() {
         const DT: f32 = 0.025;
         const WORKED: u64 = 3000;
         let measure = |mode| {
@@ -1667,8 +2084,8 @@ mod tests {
             anim.trigger_idle_nudge(mode);
             assert!(anim.needs_high_fps(WORKED, false, false));
 
-            let (mut peak_aura, mut peak_peek, mut peak_reach, mut peak_warmth) =
-                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let (mut peak_aura, mut peak_peek, mut peak_reach, mut peak_warmth, mut peak_ribbon) =
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
             let mut wave_count = 0;
             let mut latest_wave_age = f32::INFINITY;
             let mut steps = 0;
@@ -1676,6 +2093,7 @@ mod tests {
                 let frame = step(&mut anim);
                 peak_peek = peak_peek.max(frame.capsule_inward);
                 peak_warmth = peak_warmth.max(frame.palette.mid.r);
+                peak_ribbon = peak_ribbon.max(frame.edge_ribbon);
                 let age = anim.ripples().last().map_or(f32::INFINITY, |wave| wave.age);
                 if age < latest_wave_age {
                     wave_count += 1;
@@ -1687,27 +2105,37 @@ mod tests {
                     peak_reach = peak_reach.max(wave.radius_along());
                 }
                 assert!(anim.embers().is_empty());
-                assert_eq!(frame.edge_ribbon, 0.0);
                 steps += 1;
             }
             assert!(!anim.needs_high_fps(WORKED, false, false));
             let settled = step(&mut anim);
             assert!(!settled.aura_visible);
             assert_eq!(settled.capsule_inward, 0.0);
+            assert_eq!(settled.edge_ribbon, 0.0);
             assert_eq!(settled.palette.mid.argb(1.0), Palette::AWAY.mid.argb(1.0));
-            (peak_aura, peak_peek, peak_reach, peak_warmth, wave_count, steps as f32 * DT)
+            (
+                peak_aura,
+                peak_peek,
+                peak_reach,
+                peak_warmth,
+                peak_ribbon,
+                wave_count,
+                steps as f32 * DT,
+            )
         };
 
-        let (sound_aura, sound_peek, sound_reach, sound_warmth, sound_waves, sound_secs) =
-            measure(EffectiveMode::Sound);
-        let (silent_aura, silent_peek, silent_reach, silent_warmth, silent_waves, silent_secs) =
-            measure(EffectiveMode::SilentVisual);
-        assert_eq!((sound_waves, silent_waves), (1, 3));
-        assert!((2.0..=2.05).contains(&sound_secs));
-        assert!((3.8..=3.85).contains(&silent_secs));
-        assert!(silent_aura > sound_aura * 1.8);
-        assert!(silent_peek > sound_peek * 2.0);
-        assert!(silent_reach > sound_reach && silent_warmth > sound_warmth);
+        let (std_aura, std_peek, std_reach, std_warmth, std_ribbon, std_waves, std_secs) =
+            measure(VisualCueLevel::Standard);
+        let (enh_aura, enh_peek, enh_reach, enh_warmth, enh_ribbon, enh_waves, enh_secs) =
+            measure(VisualCueLevel::Enhanced);
+        assert_eq!((std_waves, enh_waves), (1, 3));
+        assert!((2.0..=2.05).contains(&std_secs));
+        assert!((3.8..=3.85).contains(&enh_secs));
+        assert!(enh_aura > std_aura * 1.8);
+        assert!(enh_peek > std_peek * 2.0);
+        assert!(enh_reach > std_reach && enh_warmth > std_warmth);
+        assert_eq!(std_ribbon, 0.0);
+        assert!(enh_ribbon > 0.65);
     }
 
     #[test]
@@ -1715,13 +2143,22 @@ mod tests {
         let mut anim = Animator::new();
         anim.set_away(true);
         let step = |anim: &mut Animator, dt| {
-            anim.step(dt, 0, EffectiveMode::Sound, false, false, false, -180.0, 180.0)
+            anim.step(
+                dt,
+                0,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            )
         };
         for _ in 0..30 {
             step(&mut anim, 0.05);
         }
         // Starting the return during a nudge cancels the amber cue, without snapping colors.
-        anim.trigger_idle_nudge(EffectiveMode::SilentVisual);
+        anim.trigger_idle_nudge(VisualCueLevel::Enhanced);
         let before = step(&mut anim, 0.12);
         anim.reset();
         anim.trigger_return_shimmer();
@@ -1755,14 +2192,41 @@ mod tests {
         let mut anim = Animator::new();
         let mut max_inward = 0.0f32;
         for _ in 0..80 {
-            let f = anim.step(0.05, 3000, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+            let f = anim.step(
+                0.05,
+                3000,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
             max_inward = max_inward.max(f.capsule_inward);
         }
         assert!(max_inward > 15.0);
         assert!(!anim.embers().is_empty());
 
-        let before = anim.step(0.05, 3000, EffectiveMode::SilentVisual, false, true, false, -180.0, 180.0);
-        let after = anim.step(0.05, 3000, EffectiveMode::SilentVisual, false, true, false, -180.0, 180.0);
+        let before = anim.step(
+            0.05,
+            3000,
+            VisualCueLevel::Enhanced,
+            false,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
+        let after = anim.step(
+            0.05,
+            3000,
+            VisualCueLevel::Enhanced,
+            false,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
         assert!((after.capsule_along - before.capsule_along).abs() < 0.001);
     }
 
@@ -1774,7 +2238,16 @@ mod tests {
             let mut anim = Animator::new();
             let mut last_hover_t = 0.0f32;
             for _ in 0..20 {
-                let frame = anim.step(0.025, worked, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+                let frame = anim.step(
+                    0.025,
+                    worked,
+                    VisualCueLevel::Standard,
+                    true,
+                    true,
+                    false,
+                    -180.0,
+                    180.0,
+                );
                 assert_eq!(frame.capsule_inward, 0.0);
                 last_hover_t = frame.hover_t;
             }
@@ -1784,43 +2257,133 @@ mod tests {
         // Hovering in Overdue2 pauses bobbing and holds capsule steady under the cursor.
         let mut anim = Animator::new();
         for _ in 0..60 {
-            anim.step(0.05, 2000, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            anim.step(
+                0.05,
+                2000,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
-        let locked = anim.step(0.05, 2000, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+        let locked = anim.step(
+            0.05,
+            2000,
+            VisualCueLevel::Standard,
+            true,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
         for _ in 0..30 {
-            let next = anim.step(0.05, 2000, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+            let next = anim.step(
+                0.05,
+                2000,
+                VisualCueLevel::Standard,
+                true,
+                true,
+                false,
+                -180.0,
+                180.0,
+            );
             assert_eq!(next.capsule_inward, locked.capsule_inward);
             assert_eq!(next.capsule_along, locked.capsule_along);
         }
 
         // Triggering a milestone while hovered plays ripples/shimmer without moving the capsule off the edge.
         let mut anim = Animator::new();
-        anim.step(0.05, 1019, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
-        anim.trigger_milestone(0, EffectiveMode::SilentVisual);
+        anim.step(
+            0.05,
+            1019,
+            VisualCueLevel::Enhanced,
+            true,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
+        anim.trigger_milestone(0, VisualCueLevel::Enhanced);
         assert!(!anim.ripples().is_empty());
         for _ in 0..20 {
-            let f = anim.step(0.05, 1020, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+            let f = anim.step(
+                0.05,
+                1020,
+                VisualCueLevel::Enhanced,
+                true,
+                true,
+                false,
+                -180.0,
+                180.0,
+            );
             assert_eq!(f.capsule_inward, 0.0);
             assert_eq!(f.capsule_along, 0.0);
         }
 
         // Hovering mid-peek freezes position while hovered and resumes cleanly once unhovered.
         let mut anim = Animator::new();
-        anim.trigger_milestone(1, EffectiveMode::SilentVisual);
+        anim.trigger_milestone(1, VisualCueLevel::Enhanced);
         for _ in 0..8 {
-            anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+            anim.step(
+                0.05,
+                1200,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
-        let frozen = anim.step(0.05, 1200, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+        let frozen = anim.step(
+            0.05,
+            1200,
+            VisualCueLevel::Enhanced,
+            true,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
         assert!(frozen.capsule_inward > 0.0);
         for _ in 0..20 {
-            let f = anim.step(0.05, 1200, EffectiveMode::SilentVisual, true, true, false, -180.0, 180.0);
+            let f = anim.step(
+                0.05,
+                1200,
+                VisualCueLevel::Enhanced,
+                true,
+                true,
+                false,
+                -180.0,
+                180.0,
+            );
             assert_eq!(f.capsule_inward, frozen.capsule_inward);
             assert_eq!(f.capsule_along, frozen.capsule_along);
         }
         for _ in 0..100 {
-            anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+            anim.step(
+                0.05,
+                1200,
+                VisualCueLevel::Enhanced,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
-        let returned = anim.step(0.05, 1200, EffectiveMode::SilentVisual, false, false, false, -180.0, 180.0);
+        let returned = anim.step(
+            0.05,
+            1200,
+            VisualCueLevel::Enhanced,
+            false,
+            false,
+            false,
+            -180.0,
+            180.0,
+        );
         assert_eq!(returned.capsule_inward, 0.0);
     }
 
@@ -1829,15 +2392,33 @@ mod tests {
         let mut anim = Animator::new();
         // Before 22:00 (e.g. 21:00 = 1260s): calm golden, no fuse, no base lean-out
         for _ in 0..40 {
-            anim.step(0.05, 1260, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            anim.step(
+                0.05,
+                1260,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
-        let calm = anim.step(0.05, 1260, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        let calm = anim.step(
+            0.05,
+            1260,
+            VisualCueLevel::Standard,
+            false,
+            false,
+            false,
+            -180.0,
+            180.0,
+        );
         assert_eq!(calm.finale_urgency, 0.0);
         assert_eq!(calm.golden_fuse_alpha, 0.0);
         assert_eq!(calm.capsule_inward, 0.0);
 
         // At 22:00 (1320s): Last Call milestone triggers peek, ripple, shimmer, and warm golden embers
-        anim.trigger_milestone(MILESTONE_GOLDEN_LAST_MIN, EffectiveMode::SilentVisual);
+        anim.trigger_milestone(MILESTONE_GOLDEN_LAST_MIN, VisualCueLevel::Enhanced);
         assert!(!anim.ripples().is_empty());
         assert!(!anim.embers().is_empty());
         assert_eq!(anim.embers()[0].core_color.g, Palette::GOLD.meniscus.g);
@@ -1845,10 +2426,28 @@ mod tests {
         // Advance through 22:05 -> 22:45 -> 22:55 and check fuse shrinks + color warms toward Amber
         let mut early_fuse = 0.0f32;
         for _ in 0..25 {
-            let f = anim.step(0.05, 1325, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            let f = anim.step(
+                0.05,
+                1325,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
             early_fuse = f.golden_fuse_ratio;
         }
-        let f_mid = anim.step(0.05, 1350, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+        let f_mid = anim.step(
+            0.05,
+            1350,
+            VisualCueLevel::Standard,
+            false,
+            false,
+            false,
+            -180.0,
+            180.0,
+        );
         assert!(f_mid.golden_fuse_alpha > 0.8);
         assert!(f_mid.golden_fuse_ratio < early_fuse);
         assert!(f_mid.finale_urgency > 0.45 && f_mid.finale_urgency < 0.6);
@@ -1856,16 +2455,43 @@ mod tests {
         // Wait for peek to finish and verify steady finale base lean-out at 22:55 (1375s)
         let mut late = f_mid;
         for _ in 0..80 {
-            late = anim.step(0.05, 1375, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            late = anim.step(
+                0.05,
+                1375,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
         assert!(late.golden_fuse_ratio < 0.15);
         assert!(late.capsule_inward > 2.0);
         assert!(late.palette.mid.g < Palette::GOLD.mid.g - 40.0);
 
         // Hovering during Golden Finale freezes capsule position rock-steady under the cursor
-        let locked = anim.step(0.05, 1375, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+        let locked = anim.step(
+            0.05,
+            1375,
+            VisualCueLevel::Standard,
+            true,
+            true,
+            false,
+            -180.0,
+            180.0,
+        );
         for _ in 0..25 {
-            let held = anim.step(0.05, 1375, EffectiveMode::Sound, true, true, false, -180.0, 180.0);
+            let held = anim.step(
+                0.05,
+                1375,
+                VisualCueLevel::Standard,
+                true,
+                true,
+                false,
+                -180.0,
+                180.0,
+            );
             assert_eq!(held.capsule_inward, locked.capsule_inward);
             assert_eq!(held.capsule_along, locked.capsule_along);
         }
@@ -1873,7 +2499,16 @@ mod tests {
         // After 23:00 (1381s): golden fuse smoothly fades out to 0
         let mut after = late;
         for _ in 0..30 {
-            after = anim.step(0.05, 1381, EffectiveMode::Sound, false, false, false, -180.0, 180.0);
+            after = anim.step(
+                0.05,
+                1381,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
         }
         assert_eq!(after.phase, WorkPhase::Overdue1);
         assert_eq!(after.golden_fuse_alpha, 0.0);
@@ -1887,7 +2522,7 @@ mod tests {
         let mut wd = anim.step_with_bedtime(
             0.05,
             300,
-            EffectiveMode::Sound,
+            VisualCueLevel::Standard,
             false,
             false,
             false,
@@ -1899,7 +2534,7 @@ mod tests {
             wd = anim.step_with_bedtime(
                 0.05,
                 300,
-                EffectiveMode::Sound,
+                VisualCueLevel::Standard,
                 false,
                 false,
                 false,
@@ -1917,7 +2552,7 @@ mod tests {
             lc = anim.step_with_bedtime(
                 0.05,
                 300,
-                EffectiveMode::Sound,
+                VisualCueLevel::Standard,
                 false,
                 false,
                 false,
@@ -1936,7 +2571,7 @@ mod tests {
             past = anim.step_with_bedtime(
                 0.05,
                 300,
-                EffectiveMode::Sound,
+                VisualCueLevel::Standard,
                 false,
                 false,
                 false,
