@@ -25,6 +25,12 @@ pub enum BedtimeVisual {
     PastBedtime { snooze_ratio: f32, intensity: f32 },
 }
 
+impl BedtimeVisual {
+    fn takes_over(self) -> bool {
+        matches!(self, Self::LastCall { .. } | Self::PastBedtime { .. })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkPhase {
     Work,
@@ -330,6 +336,68 @@ struct IdleNudge {
     level: VisualCueLevel,
 }
 
+struct PeekSpec {
+    amplitude: f32,
+    duration: f32,
+    wiggle: f32,
+}
+
+struct RippleSpec {
+    inward: f32,
+    along: f32,
+    intensity: f32,
+    duration: f32,
+}
+
+// Enhanced cues synchronize the edge flash with the ripple count.
+struct BurstSpec {
+    beats: u8,
+    spacing: f32,
+    peak: f32,
+    duration: f32,
+}
+
+enum Sweep {
+    None,
+    Single(f32),
+    Double(f32),
+}
+
+struct Cue {
+    color: Rgb,
+    peek: Option<PeekSpec>,
+    ripple: RippleSpec,
+    burst: Option<BurstSpec>,
+    shimmer: Sweep,
+}
+
+#[derive(Clone, Copy)]
+struct FramePhase {
+    worked: u64,
+    phase: WorkPhase,
+    bedtime: BedtimeVisual,
+    enhanced: bool,
+    golden_finale: bool,
+    golden_final_30: bool,
+    finale_urgency: f32,
+    insistence: f32,
+}
+
+impl FramePhase {
+    fn patrolling(self) -> bool {
+        self.phase == WorkPhase::Overdue3 && self.bedtime == BedtimeVisual::None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MotionInput {
+    hovered: bool,
+    cursor_near: bool,
+    dragging: bool,
+    patrol_min: f32,
+    patrol_max: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VisualFrame {
     pub palette: Palette,
@@ -521,13 +589,21 @@ impl Animator {
             return;
         }
         if level.is_enhanced() {
-            self.start_peek(20.0, 2.5, 0.0);
-            self.spawn_ripple_burst(2, 0.62, Palette::BLUE.glow, 166.0, 345.0, 0.84, 2.0);
-            self.start_edge_flash(Palette::BLUE.glow, 0.78, 2.2, 2);
-            self.start_shimmer(1.5, true);
+            self.play_cue(Cue {
+                color: Palette::BLUE.glow,
+                peek: Some(PeekSpec { amplitude: 20.0, duration: 2.5, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 166.0, along: 345.0, intensity: 0.84, duration: 2.0 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.62, peak: 0.78, duration: 2.2 }),
+                shimmer: Sweep::Double(1.5),
+            });
         } else {
-            self.spawn_ripple(Palette::BLUE.glow, 90.0, 185.0, 0.34, 1.8);
-            self.start_shimmer(1.1, false);
+            self.play_cue(Cue {
+                color: Palette::BLUE.glow,
+                peek: None,
+                ripple: RippleSpec { inward: 90.0, along: 185.0, intensity: 0.34, duration: 1.8 },
+                burst: None,
+                shimmer: Sweep::Single(1.1),
+            });
         }
     }
 
@@ -557,159 +633,201 @@ impl Animator {
         }
         let enhanced = level.is_enhanced();
         match index {
-            MILESTONE_GOLDEN_ENTER => {
-                // 17m: entering golden double-points window
-                if enhanced {
-                    self.start_peek(21.0, 2.9, 0.0);
-                    self.spawn_ripple_burst(2, 0.72, Palette::GOLD.glow, 158.0, 315.0, 0.78, 2.2);
-                    self.start_edge_flash(Palette::GOLD.glow, 0.72, 2.4, 2);
-                    self.start_shimmer(1.4, true);
-                } else {
-                    self.start_peek(10.0, 2.3, 0.0);
-                    self.spawn_ripple(Palette::GOLD.glow, 86.0, 184.0, 0.36, 2.2);
-                    self.start_shimmer(1.1, false);
-                }
-            }
-            MILESTONE_OPTIMAL => {
-                // 20m: optimal rest point
-                if enhanced {
-                    self.start_peek(26.0, 3.2, 0.0);
-                    self.spawn_ripple_burst(3, 0.68, Palette::GOLD.glow, 174.0, 355.0, 0.88, 2.2);
-                    self.start_edge_flash(Palette::GOLD.glow, 0.85, 3.0, 3);
-                    self.start_shimmer(1.6, true);
-                    for _ in 0..3 {
-                        self.spawn_golden_ember(0.2, true);
-                    }
-                } else {
-                    self.start_peek(12.5, 2.6, 0.0);
-                    self.spawn_ripple(Palette::GOLD.glow, 104.0, 210.0, 0.44, 2.4);
-                    self.start_shimmer(1.3, false);
-                }
-            }
-            MILESTONE_GOLDEN_LAST_MIN => {
-                // 22m: Last Call — 60s left for double points!
-                if enhanced {
-                    self.start_peek(28.0, 3.1, 4.5);
-                    self.spawn_ripple_burst(3, 0.62, Palette::AMBER.glow, 182.0, 380.0, 0.94, 2.2);
-                    self.start_edge_flash(Palette::AMBER.glow, 0.92, 2.9, 3);
-                    self.start_shimmer(1.6, true);
-                    for _ in 0..5 {
-                        self.spawn_golden_ember(0.35, true);
-                    }
-                } else {
-                    self.start_peek(15.0, 2.6, 2.6);
-                    self.spawn_ripple(Palette::AMBER.glow, 118.0, 230.0, 0.52, 2.5);
-                    self.start_shimmer(1.35, true);
-                    for _ in 0..3 {
-                        self.spawn_golden_ember(0.25, false);
-                    }
-                }
-            }
-            MILESTONE_GOLDEN_LAST_30S => {
-                // 22:30: Final 30s nudge!
-                if enhanced {
-                    self.start_peek(25.0, 2.6, 5.2);
-                    self.spawn_ripple_burst(2, 0.58, Palette::AMBER.glow, 176.0, 360.0, 0.90, 2.0);
-                    self.start_edge_flash(Palette::AMBER.glow, 0.88, 2.2, 2);
-                    self.start_shimmer(1.3, true);
-                    for _ in 0..4 {
-                        self.spawn_golden_ember(0.75, true);
-                    }
-                } else {
-                    self.start_peek(14.0, 2.25, 3.5);
-                    self.spawn_ripple(Palette::AMBER.glow, 112.0, 218.0, 0.50, 2.2);
-                    self.start_shimmer(1.0, false);
-                    for _ in 0..2 {
-                        self.spawn_golden_ember(0.7, false);
-                    }
-                }
-            }
-            MILESTONE_OVERDUE => {
-                // 23m: overdue begins
-                if enhanced {
-                    self.start_peek(26.0, 3.1, 4.0);
-                    self.spawn_ripple_burst(3, 0.68, Palette::RED.glow, 178.0, 365.0, 0.90, 2.2);
-                    self.start_edge_flash(Palette::RED.glow, 0.88, 3.0, 3);
-                    self.start_shimmer(1.5, true);
-                    for _ in 0..4 {
-                        self.spawn_ember(WorkPhase::Overdue1, 0.25, true);
-                    }
-                } else {
-                    self.start_peek(12.0, 2.5, 1.2);
-                    self.spawn_ripple(Palette::RED.glow, 100.0, 200.0, 0.42, 2.3);
-                }
-            }
-            MILESTONE_BEDTIME_WINDDOWN => {
-                // 30m before bedtime: soft moonlit entrance
-                if enhanced {
-                    self.start_peek(19.0, 3.2, 0.0);
-                    self.spawn_ripple_burst(
-                        2,
-                        0.90,
-                        Palette::TWILIGHT.glow,
-                        158.0,
-                        325.0,
-                        0.76,
-                        2.6,
-                    );
-                    self.start_edge_flash(Palette::TWILIGHT.glow, 0.68, 3.0, 2);
-                    self.start_shimmer(1.5, false);
-                } else {
-                    self.start_peek(9.5, 2.6, 0.0);
-                    self.spawn_ripple(Palette::TWILIGHT.glow, 92.0, 196.0, 0.38, 2.6);
-                    self.start_shimmer(1.3, false);
-                }
-            }
-            MILESTONE_BEDTIME_LAST_CALL => {
-                // 5m before bedtime: calm twilight runway begins
-                if enhanced {
-                    self.start_peek(24.0, 3.5, 0.0);
-                    self.spawn_ripple_burst(
-                        3,
-                        0.85,
-                        Palette::TWILIGHT.glow,
-                        174.0,
-                        360.0,
-                        0.86,
-                        2.6,
-                    );
-                    self.start_edge_flash(Palette::TWILIGHT.glow, 0.82, 3.5, 3);
-                    self.start_shimmer(1.7, true);
-                    for _ in 0..4 {
-                        self.spawn_twilight_ember(0.45, true);
-                    }
-                } else {
-                    self.start_peek(12.0, 2.8, 0.0);
-                    self.spawn_ripple(Palette::TWILIGHT.glow, 114.0, 228.0, 0.48, 2.8);
-                    self.start_shimmer(1.5, true);
-                    for _ in 0..2 {
-                        self.spawn_twilight_ember(0.4, false);
-                    }
-                }
-            }
-            MILESTONE_BEDTIME_OVERDUE => {
-                // Past bedtime snooze pulse
-                if enhanced {
-                    self.start_peek(18.0, 3.0, 0.0);
-                    self.spawn_ripple_burst(
-                        2,
-                        0.85,
-                        Palette::MIDNIGHT.glow,
-                        172.0,
-                        355.0,
-                        0.84,
-                        2.6,
-                    );
-                    self.start_edge_flash(Palette::MIDNIGHT.glow, 0.80, 3.0, 2);
-                    self.start_shimmer(1.6, true);
-                } else {
-                    self.spawn_ripple(Palette::MIDNIGHT.glow, 118.0, 232.0, 0.46, 2.7);
-                    self.start_shimmer(1.4, false);
-                }
-            }
+            MILESTONE_GOLDEN_ENTER => self.cue_golden_enter(enhanced),
+            MILESTONE_OPTIMAL => self.cue_optimal(enhanced),
+            MILESTONE_GOLDEN_LAST_MIN => self.cue_golden_last_min(enhanced),
+            MILESTONE_GOLDEN_LAST_30S => self.cue_golden_last_30s(enhanced),
+            MILESTONE_OVERDUE => self.cue_overdue(enhanced),
+            MILESTONE_BEDTIME_WINDDOWN => self.cue_bedtime_winddown(enhanced),
+            MILESTONE_BEDTIME_LAST_CALL => self.cue_bedtime_last_call(enhanced),
+            MILESTONE_BEDTIME_OVERDUE => self.cue_bedtime_overdue(enhanced),
             _ => (),
         }
         self.nudge_timer = 0.0;
+    }
+
+    fn cue_golden_enter(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::GOLD.glow,
+                peek: Some(PeekSpec { amplitude: 21.0, duration: 2.9, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 158.0, along: 315.0, intensity: 0.78, duration: 2.2 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.72, peak: 0.72, duration: 2.4 }),
+                shimmer: Sweep::Double(1.4),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::GOLD.glow,
+                peek: Some(PeekSpec { amplitude: 10.0, duration: 2.3, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 86.0, along: 184.0, intensity: 0.36, duration: 2.2 },
+                burst: None,
+                shimmer: Sweep::Single(1.1),
+            });
+        }
+    }
+
+    fn cue_optimal(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::GOLD.glow,
+                peek: Some(PeekSpec { amplitude: 26.0, duration: 3.2, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 174.0, along: 355.0, intensity: 0.88, duration: 2.2 },
+                burst: Some(BurstSpec { beats: 3, spacing: 0.68, peak: 0.85, duration: 3.0 }),
+                shimmer: Sweep::Double(1.6),
+            });
+            for _ in 0..3 {
+                self.spawn_golden_ember(0.2, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::GOLD.glow,
+                peek: Some(PeekSpec { amplitude: 12.5, duration: 2.6, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 104.0, along: 210.0, intensity: 0.44, duration: 2.4 },
+                burst: None,
+                shimmer: Sweep::Single(1.3),
+            });
+        }
+    }
+
+    fn cue_golden_last_min(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 28.0, duration: 3.1, wiggle: 4.5 }),
+                ripple: RippleSpec { inward: 182.0, along: 380.0, intensity: 0.94, duration: 2.2 },
+                burst: Some(BurstSpec { beats: 3, spacing: 0.62, peak: 0.92, duration: 2.9 }),
+                shimmer: Sweep::Double(1.6),
+            });
+            for _ in 0..5 {
+                self.spawn_golden_ember(0.35, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 15.0, duration: 2.6, wiggle: 2.6 }),
+                ripple: RippleSpec { inward: 118.0, along: 230.0, intensity: 0.52, duration: 2.5 },
+                burst: None,
+                shimmer: Sweep::Double(1.35),
+            });
+            for _ in 0..3 {
+                self.spawn_golden_ember(0.25, false);
+            }
+        }
+    }
+
+    fn cue_golden_last_30s(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 25.0, duration: 2.6, wiggle: 5.2 }),
+                ripple: RippleSpec { inward: 176.0, along: 360.0, intensity: 0.90, duration: 2.0 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.58, peak: 0.88, duration: 2.2 }),
+                shimmer: Sweep::Double(1.3),
+            });
+            for _ in 0..4 {
+                self.spawn_golden_ember(0.75, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 14.0, duration: 2.25, wiggle: 3.5 }),
+                ripple: RippleSpec { inward: 112.0, along: 218.0, intensity: 0.50, duration: 2.2 },
+                burst: None,
+                shimmer: Sweep::Single(1.0),
+            });
+            for _ in 0..2 {
+                self.spawn_golden_ember(0.7, false);
+            }
+        }
+    }
+
+    fn cue_overdue(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 26.0, duration: 3.1, wiggle: 4.0 }),
+                ripple: RippleSpec { inward: 178.0, along: 365.0, intensity: 0.90, duration: 2.2 },
+                burst: Some(BurstSpec { beats: 3, spacing: 0.68, peak: 0.88, duration: 3.0 }),
+                shimmer: Sweep::Double(1.5),
+            });
+            for _ in 0..4 {
+                self.spawn_ember(WorkPhase::Overdue1, 0.25, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 12.0, duration: 2.5, wiggle: 1.2 }),
+                ripple: RippleSpec { inward: 100.0, along: 200.0, intensity: 0.42, duration: 2.3 },
+                burst: None,
+                shimmer: Sweep::None,
+            });
+        }
+    }
+
+    fn cue_bedtime_winddown(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::TWILIGHT.glow,
+                peek: Some(PeekSpec { amplitude: 19.0, duration: 3.2, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 158.0, along: 325.0, intensity: 0.76, duration: 2.6 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.90, peak: 0.68, duration: 3.0 }),
+                shimmer: Sweep::Single(1.5),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::TWILIGHT.glow,
+                peek: Some(PeekSpec { amplitude: 9.5, duration: 2.6, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 92.0, along: 196.0, intensity: 0.38, duration: 2.6 },
+                burst: None,
+                shimmer: Sweep::Single(1.3),
+            });
+        }
+    }
+
+    fn cue_bedtime_last_call(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::TWILIGHT.glow,
+                peek: Some(PeekSpec { amplitude: 24.0, duration: 3.5, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 174.0, along: 360.0, intensity: 0.86, duration: 2.6 },
+                burst: Some(BurstSpec { beats: 3, spacing: 0.85, peak: 0.82, duration: 3.5 }),
+                shimmer: Sweep::Double(1.7),
+            });
+            for _ in 0..4 {
+                self.spawn_twilight_ember(0.45, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::TWILIGHT.glow,
+                peek: Some(PeekSpec { amplitude: 12.0, duration: 2.8, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 114.0, along: 228.0, intensity: 0.48, duration: 2.8 },
+                burst: None,
+                shimmer: Sweep::Double(1.5),
+            });
+            for _ in 0..2 {
+                self.spawn_twilight_ember(0.4, false);
+            }
+        }
+    }
+
+    fn cue_bedtime_overdue(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::MIDNIGHT.glow,
+                peek: Some(PeekSpec { amplitude: 18.0, duration: 3.0, wiggle: 0.0 }),
+                ripple: RippleSpec { inward: 172.0, along: 355.0, intensity: 0.84, duration: 2.6 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.85, peak: 0.80, duration: 3.0 }),
+                shimmer: Sweep::Double(1.6),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::MIDNIGHT.glow,
+                peek: None,
+                ripple: RippleSpec { inward: 118.0, along: 232.0, intensity: 0.46, duration: 2.7 },
+                burst: None,
+                shimmer: Sweep::Single(1.4),
+            });
+        }
     }
 
     pub fn ripples(&self) -> &[Ripple] {
@@ -812,6 +930,38 @@ impl Animator {
             return self.step_presence(dt, worked, hovered, cursor_near, dragging);
         }
 
+        let input = MotionInput { hovered, cursor_near, dragging, patrol_min, patrol_max };
+        let state = self.resolve_phase(dt, worked, level, bedtime);
+        self.apply_phase_transition(state);
+
+        self.advance_fuse(dt, state, dragging);
+        self.advance_breath(dt, state);
+        self.advance_phase_palette(dt, state);
+        self.advance_lean(dt, state, input);
+
+        // Cue bursts originate at the pre-patrol position and consume RNG before patrol.
+        if !dragging && !hovered {
+            self.advance_nudges(dt, state, cursor_near);
+        }
+        self.advance_patrol(dt, state, input);
+        self.advance_peek(dt, input);
+        let shimmer = self.advance_shimmer(dt);
+        self.advance_ripples(dt);
+        if !dragging {
+            self.emit_ambient_embers(dt, state);
+        }
+        self.advance_embers(dt);
+        self.advance_flash(dt);
+        self.compose_frame(state, input, shimmer)
+    }
+
+    fn resolve_phase(
+        &mut self,
+        dt: f32,
+        worked: u64,
+        level: VisualCueLevel,
+        bedtime: BedtimeVisual,
+    ) -> FramePhase {
         // Track smooth sub-second progression so the shrinking golden fuse glides at 40 FPS
         if worked != self.last_worked_sec {
             self.last_worked_sec = worked;
@@ -823,29 +973,71 @@ impl Animator {
 
         let phase = WorkPhase::from_worked_with_config(worked, self.focus);
         let enhanced = level.is_enhanced();
-        let bedtime_takeover = matches!(
-            bedtime,
-            BedtimeVisual::LastCall { .. } | BedtimeVisual::PastBedtime { .. }
-        );
-        let in_golden_finale = !bedtime_takeover
+        let golden_finale = !bedtime.takes_over()
             && phase == WorkPhase::Golden
             && worked >= self.focus.golden_finale_start_secs();
-        let in_bedtime_fuse = matches!(bedtime, BedtimeVisual::LastCall { .. });
+        let golden_final_30 = golden_finale && worked >= self.focus.golden_final_30_start_secs();
         let finale_urgency = if let BedtimeVisual::LastCall { ratio } = bedtime {
             (1.0 - ratio).clamp(0.0, 1.0)
-        } else if in_golden_finale {
+        } else if golden_finale {
             ((worked_f - self.focus.golden_finale_start_secs() as f32)
                 / self.focus.golden_finale_secs() as f32)
                 .clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let insistence = if let BedtimeVisual::PastBedtime { intensity, .. } = bedtime {
+            intensity.clamp(0.0, 1.0)
+        } else if worked > self.focus.overdue_stage3_secs() {
+            ((worked - self.focus.overdue_stage3_secs()) as f32 / (20.0 * 60.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        FramePhase {
+            worked,
+            phase,
+            bedtime,
+            enhanced,
+            golden_finale,
+            golden_final_30,
+            finale_urgency,
+            insistence,
+        }
+    }
+
+    fn apply_phase_transition(&mut self, state: FramePhase) {
+        let FramePhase { phase, bedtime, .. } = state;
+        let target_tone = match bedtime {
+            BedtimeVisual::PastBedtime { .. } => 4,
+            BedtimeVisual::LastCall { .. } => 3,
+            BedtimeVisual::WindDown if phase == WorkPhase::Work => 3,
+            _ => phase.tone_index(),
+        };
+        if target_tone != self.last_tone {
+            self.transition_to_tone(target_tone);
+            if !bedtime.takes_over() && phase == WorkPhase::Overdue1 && self.peek.is_none() {
+                self.nudge_timer = 0.0;
+            }
+        }
+        // Abandon the path even while dragging or hovered. Keep the current
+        // offset until movement resumes so the capsule can glide home.
+        if !state.patrolling() {
+            self.patrol_start = 0.0;
+            self.patrol_target = 0.0;
+            self.patrol_t = 1.0;
+        }
+    }
+
+    fn advance_fuse(&mut self, dt: f32, state: FramePhase, dragging: bool) {
+        let FramePhase { bedtime, golden_finale, finale_urgency, .. } = state;
+        let in_bedtime_fuse = matches!(bedtime, BedtimeVisual::LastCall { .. });
         if let BedtimeVisual::LastCall { ratio } = bedtime {
             self.fuse_ratio = ratio.clamp(0.0, 1.0);
-        } else if in_golden_finale {
+        } else if golden_finale {
             self.fuse_ratio = (1.0 - finale_urgency).clamp(0.0, 1.0);
         }
-        let fuse_target = if (in_golden_finale || in_bedtime_fuse) && !dragging {
+        let fuse_target = if (golden_finale || in_bedtime_fuse) && !dragging {
             1.0
         } else {
             0.0
@@ -862,15 +1054,10 @@ impl Animator {
         } else {
             self.fuse_alpha -= fuse_speed * dt;
         }
+    }
 
-        let insistence = if let BedtimeVisual::PastBedtime { intensity, .. } = bedtime {
-            intensity.clamp(0.0, 1.0)
-        } else if worked > self.focus.overdue_stage3_secs() {
-            ((worked - self.focus.overdue_stage3_secs()) as f32 / (20.0 * 60.0)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
+    fn advance_breath(&mut self, dt: f32, state: FramePhase) {
+        let FramePhase { phase, bedtime, finale_urgency, insistence, .. } = state;
         // Integrate breath phase monotonically so accelerating Golden Finale never phase-jumps
         let breath_period = match bedtime {
             BedtimeVisual::PastBedtime { .. } => 5.2,
@@ -885,349 +1072,369 @@ impl Animator {
             },
         };
         self.breath_phase = (self.breath_phase + dt / breath_period).fract();
+    }
 
-        // Smooth palette crossfade (with warm Gold -> Amber ramp during Golden Finale,
-        // and Twilight -> Midnight during bedtime LastCall / PastBedtime)
-        let target_tone = match bedtime {
-            BedtimeVisual::PastBedtime { .. } => 4,
-            BedtimeVisual::LastCall { .. } => 3,
-            BedtimeVisual::WindDown if phase == WorkPhase::Work => 3,
-            _ => phase.tone_index(),
-        };
-        if target_tone != self.last_tone {
-            self.transition_to_tone(target_tone);
-            if !bedtime_takeover && phase == WorkPhase::Overdue1 && self.peek.is_none() {
-                self.nudge_timer = 0.0;
-            }
-        }
-        let base_palette = self.advance_palette(dt);
-        let palette = if in_bedtime_fuse {
-            base_palette.lerp(Palette::MIDNIGHT, smoothstep(finale_urgency))
-        } else if in_golden_finale {
-            base_palette.lerp(Palette::AMBER, smoothstep(finale_urgency))
+    fn advance_phase_palette(&mut self, dt: f32, state: FramePhase) {
+        let base = self.advance_palette(dt);
+        self.last_palette = if matches!(state.bedtime, BedtimeVisual::LastCall { .. }) {
+            base.lerp(Palette::MIDNIGHT, smoothstep(state.finale_urgency))
+        } else if state.golden_finale {
+            base.lerp(Palette::AMBER, smoothstep(state.finale_urgency))
         } else {
-            base_palette
+            base
         };
-        self.last_palette = palette;
+    }
 
-        // Base inward lean-out by phase.
-        // Freeze position completely while actively hovered so the capsule never drifts out from under the cursor.
-        if dragging {
-            let lerp_rate = 1.0 - (-dt * 6.0).exp();
-            self.base_inward += (0.0 - self.base_inward) * lerp_rate;
-        } else if !hovered {
-            let target_base_inward = match bedtime {
-                BedtimeVisual::LastCall { .. } => {
-                    let base = if enhanced { 2.2 } else { 1.2 }
-                        + (if enhanced { 5.2 } else { 3.0 }) * smoothstep(finale_urgency);
-                    let bob = if cursor_near {
-                        0.0
-                    } else {
-                        (self.breath_phase * TAU).sin() * 0.9
-                    };
-                    (base + bob).max(0.0)
-                }
-                BedtimeVisual::PastBedtime { intensity, .. } => {
-                    let base =
-                        (if enhanced { 6.0 } else { 3.5 }) + intensity.clamp(0.0, 1.0) * 4.5;
-                    let bob = if cursor_near {
-                        0.0
-                    } else {
-                        (self.breath_phase * TAU).sin() * 1.1
-                    };
-                    (base + bob).max(0.0)
-                }
-                _ => match phase {
-                    WorkPhase::Work | WorkPhase::Overdue1 => 0.0,
-                    WorkPhase::Golden => {
-                        if in_golden_finale {
-                            // Gently leans out from the edge during the final 60s ("I'm waiting for your click!")
-                            let base = if enhanced { 2.8 } else { 1.6 }
-                                + (if enhanced { 6.4 } else { 3.8 }) * smoothstep(finale_urgency);
-                            let bob = if cursor_near {
-                                0.0
-                            } else {
-                                (self.breath_phase * TAU).sin() * (1.1 + 1.0 * finale_urgency)
-                            };
-                            (base + bob).max(0.0)
-                        } else {
-                            0.0
-                        }
-                    }
-                    WorkPhase::Overdue2 => {
-                        let base = if enhanced { 9.5 } else { 5.5 };
-                        let bob = if cursor_near {
-                            0.0
-                        } else {
-                            (self.clock * TAU / 2.6).sin() * 2.0
-                        };
-                        base + bob
-                    }
-                    WorkPhase::Overdue3 => {
-                        // Bold unmistakable presence: floats noticeably inward & gently bobs
-                        let base = if enhanced { 17.5 } else { 12.0 } + insistence * 12.0;
-                        let bob = if cursor_near {
-                            0.0
-                        } else {
-                            (self.clock * TAU / 1.85).sin() * (3.0 + insistence * 2.5)
-                        };
-                        base + bob
-                    }
-                },
-            };
-            let lerp_rate = 1.0 - (-dt * 6.0).exp();
-            self.base_inward += (target_base_inward - self.base_inward) * lerp_rate;
+    fn advance_lean(&mut self, dt: f32, state: FramePhase, input: MotionInput) {
+        // Hold the capsule under the cursor; dragging takes precedence over hover.
+        if input.hovered && !input.dragging {
+            return;
         }
+        let target = if input.dragging {
+            0.0
+        } else {
+            self.lean_target(state, input.cursor_near)
+        };
+        self.base_inward += (target - self.base_inward) * (1.0 - (-dt * 6.0).exp());
+    }
 
-        // Periodic nudges: calm twilight pulses in bedtime mode, or escalating daytime nudges
-        if !dragging && !hovered {
-            match bedtime {
-                BedtimeVisual::PastBedtime { intensity, .. } => {
-                    self.nudge_timer += dt;
-                    let interval = if enhanced { 34.0 } else { 52.0 };
-                    if self.nudge_timer >= interval && !cursor_near {
-                        self.nudge_timer = 0.0;
-                        if enhanced {
-                            self.spawn_ripple_burst(
-                                2,
-                                0.80,
-                                Palette::MIDNIGHT.glow,
-                                (138.0 + intensity * 28.0).min(176.0),
-                                295.0 + intensity * 55.0,
-                                0.74,
-                                2.6,
-                            );
-                            self.start_edge_flash(
-                                Palette::MIDNIGHT.glow,
-                                (0.64 + intensity * 0.16).min(0.82),
-                                2.6,
-                                2,
-                            );
-                            self.start_shimmer(1.6, true);
-                        } else {
-                            self.spawn_ripple(
-                                Palette::MIDNIGHT.glow,
-                                (104.0 + intensity * 28.0) * 0.95,
-                                (215.0 + intensity * 45.0) * 0.95,
-                                0.38,
-                                2.7,
-                            );
-                            self.start_shimmer(1.5, false);
-                        }
-                    }
-                }
-                BedtimeVisual::LastCall { ratio } => {
-                    if ratio < 0.2 {
-                        self.nudge_timer += dt;
-                        let interval = if enhanced { 18.0 } else { 20.0 };
-                        if self.nudge_timer >= interval && !cursor_near {
-                            self.nudge_timer = 0.0;
-                            let color = Palette::TWILIGHT
-                                .glow
-                                .lerp(Palette::MIDNIGHT.glow, finale_urgency);
-                            if enhanced {
-                                self.spawn_ripple_burst(2, 0.72, color, 152.0, 315.0, 0.76, 2.4);
-                                self.start_edge_flash(color, 0.68, 2.4, 2);
-                                self.start_shimmer(1.4, true);
-                            } else {
-                                self.spawn_ripple(color, 104.5, 214.0, 0.40, 2.4);
-                                self.start_shimmer(1.3, false);
-                            }
-                        }
-                    } else {
-                        self.nudge_timer = 0.0;
-                    }
-                }
-                _ => match phase {
-                    WorkPhase::Golden if worked >= self.focus.golden_final_30_start_secs() => {
-                        self.nudge_timer += dt;
-                        if self.nudge_timer >= 15.0 && !cursor_near {
-                            self.nudge_timer = 0.0;
-                            if enhanced {
-                                self.start_peek(18.0, 2.1, 3.8);
-                                self.spawn_ripple_burst(
-                                    2,
-                                    0.52,
-                                    Palette::AMBER.glow,
-                                    164.0,
-                                    335.0,
-                                    0.84,
-                                    2.0,
-                                );
-                                self.start_edge_flash(Palette::AMBER.glow, 0.78, 2.0, 2);
-                                self.start_shimmer(1.3, true);
-                                for _ in 0..3 {
-                                    self.spawn_golden_ember(finale_urgency, true);
-                                }
-                            } else {
-                                self.start_peek(10.5, 1.9, 2.5);
-                                self.spawn_ripple(Palette::AMBER.glow, 110.0, 216.0, 0.46, 2.0);
-                                self.start_shimmer(1.15, true);
-                                for _ in 0..2 {
-                                    self.spawn_golden_ember(finale_urgency, false);
-                                }
-                            }
-                        }
-                    }
-                    WorkPhase::Golden
-                        if enhanced && worked < self.focus.golden_finale_start_secs() =>
-                    {
-                        self.nudge_timer += dt;
-                        if self.nudge_timer >= 75.0 && !cursor_near {
-                            self.nudge_timer = 0.0;
-                            self.start_peek(14.0, 2.2, 0.0);
-                            self.spawn_ripple(Palette::GOLD.glow, 142.0, 290.0, 0.68, 2.2);
-                            self.start_edge_flash(Palette::GOLD.glow, 0.52, 1.8, 1);
-                            self.start_shimmer(1.25, false);
-                        }
-                    }
-                    WorkPhase::Overdue1 => {
-                        self.nudge_timer += dt;
-                        let interval = if enhanced { 65.0 } else { 160.0 };
-                        if self.nudge_timer >= interval {
-                            self.nudge_timer = 0.0;
-                            if enhanced {
-                                self.start_peek(20.0, 2.5, 2.5);
-                                self.spawn_ripple_burst(
-                                    2,
-                                    0.65,
-                                    Palette::RED.glow,
-                                    156.0,
-                                    320.0,
-                                    0.78,
-                                    2.1,
-                                );
-                                self.start_edge_flash(Palette::RED.glow, 0.68, 2.2, 2);
-                                self.start_shimmer(1.3, true);
-                            } else {
-                                self.start_peek(9.9, 2.3, 1.2);
-                                self.spawn_ripple(Palette::RED.glow, 79.0, 166.5, 0.30, 2.1);
-                            }
-                        }
-                    }
-                    WorkPhase::Overdue2 => {
-                        self.nudge_timer += dt;
-                        let interval = if enhanced { 36.0 } else { 68.0 };
-                        if self.nudge_timer >= interval {
-                            self.nudge_timer = 0.0;
-                            if enhanced {
-                                self.start_peek(24.0, 2.6, 4.8);
-                                self.spawn_ripple_burst(
-                                    2,
-                                    0.60,
-                                    Palette::RED.glow,
-                                    168.0,
-                                    345.0,
-                                    0.84,
-                                    2.2,
-                                );
-                                self.start_edge_flash(Palette::RED.glow, 0.80, 2.2, 2);
-                                self.start_shimmer(1.3, true);
-                            } else {
-                                self.start_peek(16.0, 2.4, 3.8);
-                                self.spawn_ripple(Palette::RED.glow, 112.0, 230.0, 0.44, 2.3);
-                                self.start_shimmer(1.1, false);
-                            }
-                        }
-                    }
-                    WorkPhase::Overdue3 => {
-                        self.nudge_timer += dt;
-                        // Cheeky & persistent every ~18..28s (faster as insistence grows)
-                        let base_interval = if enhanced { 19.0 } else { 27.0 };
-                        let interval = (base_interval - insistence * 7.0).max(12.0);
-                        if self.nudge_timer >= interval && !cursor_near {
-                            self.nudge_timer = 0.0;
-                            if enhanced {
-                                let lunge = (24.0 + insistence * 16.0) * 1.18;
-                                self.start_peek(lunge, 2.6, (6.0 + insistence * 3.5) * 1.15);
-                                self.spawn_ripple_burst(
-                                    2,
-                                    0.55,
-                                    Palette::RED.glow,
-                                    (160.0 + insistence * 22.0).min(184.0),
-                                    330.0 + insistence * 55.0,
-                                    0.90,
-                                    2.3,
-                                );
-                                self.start_edge_flash(Palette::RED.glow, 0.90, 2.2, 2);
-                                self.start_shimmer(1.5, true);
-                                for _ in 0..4 {
-                                    self.spawn_ember(phase, insistence, true);
-                                }
-                            } else {
-                                let lunge = 22.0 + insistence * 16.0;
-                                self.start_peek(lunge, 2.5, 5.5 + insistence * 3.5);
-                                self.spawn_ripple(
-                                    Palette::RED.glow,
-                                    132.0 + insistence * 24.0,
-                                    255.0 + insistence * 45.0,
-                                    0.58,
-                                    2.4,
-                                );
-                                self.start_shimmer(1.4, true);
-                                for _ in 0..3 {
-                                    self.spawn_ember(phase, insistence, false);
-                                }
-                            }
-                        }
-                    }
-                    WorkPhase::Work | WorkPhase::Golden => {
-                        self.nudge_timer = 0.0;
-                    }
-                },
+    fn lean_target(&self, state: FramePhase, cursor_near: bool) -> f32 {
+        let FramePhase { phase, bedtime, enhanced, finale_urgency, insistence, .. } = state;
+        let bob = |angle: f32, amplitude: f32| {
+            if cursor_near {
+                0.0
+            } else {
+                angle.sin() * amplitude
             }
+        };
+        match bedtime {
+            BedtimeVisual::LastCall { .. } => {
+                let base = if enhanced { 2.2 } else { 1.2 }
+                    + (if enhanced { 5.2 } else { 3.0 }) * smoothstep(finale_urgency);
+                (base + bob(self.breath_phase * TAU, 0.9)).max(0.0)
+            }
+            BedtimeVisual::PastBedtime { .. } => {
+                let base = (if enhanced { 6.0 } else { 3.5 }) + insistence * 4.5;
+                (base + bob(self.breath_phase * TAU, 1.1)).max(0.0)
+            }
+            _ => match phase {
+                WorkPhase::Golden if state.golden_finale => {
+                    let base = if enhanced { 2.8 } else { 1.6 }
+                        + (if enhanced { 6.4 } else { 3.8 }) * smoothstep(finale_urgency);
+                    (base + bob(self.breath_phase * TAU, 1.1 + finale_urgency)).max(0.0)
+                }
+                WorkPhase::Overdue2 => {
+                    let base = if enhanced { 9.5 } else { 5.5 };
+                    base + bob(self.clock * TAU / 2.6, 2.0)
+                }
+                WorkPhase::Overdue3 => {
+                    let base = if enhanced { 17.5 } else { 12.0 } + insistence * 12.0;
+                    base + bob(self.clock * TAU / 1.85, 3.0 + insistence * 2.5)
+                }
+                _ => 0.0,
+            },
         }
+    }
 
-        // Edge patrol in Overdue3 (daytime only) — pauses obediently whenever cursor approaches!
-        let patrolling = phase == WorkPhase::Overdue3 && bedtime == BedtimeVisual::None;
-        if !dragging && patrolling {
-            if !cursor_near && !hovered {
-                if self.patrol_t < 1.0 {
-                    self.patrol_t = (self.patrol_t + dt / self.patrol_duration).min(1.0);
-                    let e = ease_in_out_cubic(self.patrol_t);
-                    self.patrol_current =
-                        self.patrol_start + (self.patrol_target - self.patrol_start) * e;
+    fn advance_nudges(&mut self, dt: f32, state: FramePhase, cursor_near: bool) {
+        let FramePhase { phase, bedtime, enhanced, finale_urgency, insistence, .. } = state;
+        match bedtime {
+            BedtimeVisual::PastBedtime { intensity, .. } => {
+                let interval = if enhanced { 34.0 } else { 52.0 };
+                if self.nudge_due(dt, interval, cursor_near) {
+                    self.nudge_past_bedtime(enhanced, intensity);
+                }
+            }
+            BedtimeVisual::LastCall { ratio } => {
+                let interval = if enhanced { 18.0 } else { 20.0 };
+                if ratio < 0.2 {
+                    if self.nudge_due(dt, interval, cursor_near) {
+                        self.nudge_last_call(enhanced, finale_urgency);
+                    }
                 } else {
-                    self.patrol_cooldown -= dt;
-                    if self.patrol_cooldown <= 0.0 {
-                        let span = (110.0 + insistence * 110.0).min((patrol_max - patrol_min) * 0.45);
-                        let raw = if span > 24.0 {
-                            let dir = if self.patrol_current > 10.0 {
-                                -1.0
-                            } else if self.patrol_current < -10.0 {
-                                1.0
-                            } else if self.next_f32() > 0.5 {
-                                1.0
-                            } else {
-                                -1.0
-                            };
-                            let dist = (0.55 + 0.45 * self.next_f32()) * span;
-                            (self.patrol_current + dir * dist).clamp(patrol_min, patrol_max)
-                        } else {
-                            0.0
-                        };
-                        self.patrol_start = self.patrol_current;
-                        self.patrol_target = raw;
-                        self.patrol_t = 0.0;
-                        self.patrol_duration = 1.6 + self.next_f32() * 1.1;
-                        self.patrol_cooldown = (11.0 - insistence * 4.5).max(5.5) + self.next_f32() * 4.0;
-                    }
+                    self.nudge_timer = 0.0;
                 }
             }
-        } else if !patrolling {
-            // Forget the old path, but glide home from the position actually on screen.
-            self.patrol_start = 0.0;
-            self.patrol_target = 0.0;
-            self.patrol_t = 1.0;
-            if !dragging && !hovered && self.patrol_current != 0.0 {
+            _ => match phase {
+                WorkPhase::Golden if state.golden_final_30 => {
+                    if self.nudge_due(dt, 15.0, cursor_near) {
+                        self.nudge_final_30(enhanced, finale_urgency);
+                    }
+                }
+                WorkPhase::Golden if enhanced && !state.golden_finale => {
+                    if self.nudge_due(dt, 75.0, cursor_near) {
+                        self.nudge_golden();
+                    }
+                }
+                // The first two overdue stages still cue near the cursor.
+                WorkPhase::Overdue1 => {
+                    let interval = if enhanced { 65.0 } else { 160.0 };
+                    if self.nudge_due(dt, interval, false) {
+                        self.nudge_overdue1(enhanced);
+                    }
+                }
+                WorkPhase::Overdue2 => {
+                    let interval = if enhanced { 36.0 } else { 68.0 };
+                    if self.nudge_due(dt, interval, false) {
+                        self.nudge_overdue2(enhanced);
+                    }
+                }
+                WorkPhase::Overdue3 => {
+                    let base_interval = if enhanced { 19.0 } else { 27.0 };
+                    let interval = (base_interval - insistence * 7.0).max(12.0);
+                    if self.nudge_due(dt, interval, cursor_near) {
+                        self.nudge_overdue3(enhanced, insistence);
+                    }
+                }
+                WorkPhase::Work | WorkPhase::Golden => self.nudge_timer = 0.0,
+            },
+        }
+    }
+
+    fn nudge_due(&mut self, dt: f32, interval: f32, deferred: bool) -> bool {
+        self.nudge_timer += dt;
+        if self.nudge_timer >= interval && !deferred {
+            self.nudge_timer = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn nudge_past_bedtime(&mut self, enhanced: bool, intensity: f32) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::MIDNIGHT.glow,
+                peek: None,
+                ripple: RippleSpec {
+                    inward: (138.0 + intensity * 28.0).min(176.0),
+                    along: 295.0 + intensity * 55.0,
+                    intensity: 0.74,
+                    duration: 2.6,
+                },
+                burst: Some(BurstSpec {
+                    beats: 2,
+                    spacing: 0.80,
+                    peak: (0.64 + intensity * 0.16).min(0.82),
+                    duration: 2.6,
+                }),
+                shimmer: Sweep::Double(1.6),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::MIDNIGHT.glow,
+                peek: None,
+                ripple: RippleSpec {
+                    inward: (104.0 + intensity * 28.0) * 0.95,
+                    along: (215.0 + intensity * 45.0) * 0.95,
+                    intensity: 0.38,
+                    duration: 2.7,
+                },
+                burst: None,
+                shimmer: Sweep::Single(1.5),
+            });
+        }
+    }
+
+    fn nudge_last_call(&mut self, enhanced: bool, finale_urgency: f32) {
+        let color = Palette::TWILIGHT
+            .glow
+            .lerp(Palette::MIDNIGHT.glow, finale_urgency);
+        if enhanced {
+            self.play_cue(Cue {
+                color,
+                peek: None,
+                ripple: RippleSpec { inward: 152.0, along: 315.0, intensity: 0.76, duration: 2.4 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.72, peak: 0.68, duration: 2.4 }),
+                shimmer: Sweep::Double(1.4),
+            });
+        } else {
+            self.play_cue(Cue {
+                color,
+                peek: None,
+                ripple: RippleSpec { inward: 104.5, along: 214.0, intensity: 0.40, duration: 2.4 },
+                burst: None,
+                shimmer: Sweep::Single(1.3),
+            });
+        }
+    }
+
+    fn nudge_final_30(&mut self, enhanced: bool, finale_urgency: f32) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 18.0, duration: 2.1, wiggle: 3.8 }),
+                ripple: RippleSpec { inward: 164.0, along: 335.0, intensity: 0.84, duration: 2.0 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.52, peak: 0.78, duration: 2.0 }),
+                shimmer: Sweep::Double(1.3),
+            });
+            for _ in 0..3 {
+                self.spawn_golden_ember(finale_urgency, true);
+            }
+        } else {
+            self.play_cue(Cue {
+                color: Palette::AMBER.glow,
+                peek: Some(PeekSpec { amplitude: 10.5, duration: 1.9, wiggle: 2.5 }),
+                ripple: RippleSpec { inward: 110.0, along: 216.0, intensity: 0.46, duration: 2.0 },
+                burst: None,
+                shimmer: Sweep::Double(1.15),
+            });
+            for _ in 0..2 {
+                self.spawn_golden_ember(finale_urgency, false);
+            }
+        }
+    }
+
+    fn nudge_golden(&mut self) {
+        self.play_cue(Cue {
+            color: Palette::GOLD.glow,
+            peek: Some(PeekSpec { amplitude: 14.0, duration: 2.2, wiggle: 0.0 }),
+            ripple: RippleSpec { inward: 142.0, along: 290.0, intensity: 0.68, duration: 2.2 },
+            burst: Some(BurstSpec { beats: 1, spacing: 0.0, peak: 0.52, duration: 1.8 }),
+            shimmer: Sweep::Single(1.25),
+        });
+    }
+
+    fn nudge_overdue1(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 20.0, duration: 2.5, wiggle: 2.5 }),
+                ripple: RippleSpec { inward: 156.0, along: 320.0, intensity: 0.78, duration: 2.1 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.65, peak: 0.68, duration: 2.2 }),
+                shimmer: Sweep::Double(1.3),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 9.9, duration: 2.3, wiggle: 1.2 }),
+                ripple: RippleSpec { inward: 79.0, along: 166.5, intensity: 0.30, duration: 2.1 },
+                burst: None,
+                shimmer: Sweep::None,
+            });
+        }
+    }
+
+    fn nudge_overdue2(&mut self, enhanced: bool) {
+        if enhanced {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 24.0, duration: 2.6, wiggle: 4.8 }),
+                ripple: RippleSpec { inward: 168.0, along: 345.0, intensity: 0.84, duration: 2.2 },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.60, peak: 0.80, duration: 2.2 }),
+                shimmer: Sweep::Double(1.3),
+            });
+        } else {
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec { amplitude: 16.0, duration: 2.4, wiggle: 3.8 }),
+                ripple: RippleSpec { inward: 112.0, along: 230.0, intensity: 0.44, duration: 2.3 },
+                burst: None,
+                shimmer: Sweep::Single(1.1),
+            });
+        }
+    }
+
+    fn nudge_overdue3(&mut self, enhanced: bool, insistence: f32) {
+        if enhanced {
+            let lunge = (24.0 + insistence * 16.0) * 1.18;
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec {
+                    amplitude: lunge,
+                    duration: 2.6,
+                    wiggle: (6.0 + insistence * 3.5) * 1.15,
+                }),
+                ripple: RippleSpec {
+                    inward: (160.0 + insistence * 22.0).min(184.0),
+                    along: 330.0 + insistence * 55.0,
+                    intensity: 0.90,
+                    duration: 2.3,
+                },
+                burst: Some(BurstSpec { beats: 2, spacing: 0.55, peak: 0.90, duration: 2.2 }),
+                shimmer: Sweep::Double(1.5),
+            });
+            for _ in 0..4 {
+                self.spawn_ember(WorkPhase::Overdue3, insistence, true);
+            }
+        } else {
+            let lunge = 22.0 + insistence * 16.0;
+            self.play_cue(Cue {
+                color: Palette::RED.glow,
+                peek: Some(PeekSpec {
+                    amplitude: lunge,
+                    duration: 2.5,
+                    wiggle: 5.5 + insistence * 3.5,
+                }),
+                ripple: RippleSpec {
+                    inward: 132.0 + insistence * 24.0,
+                    along: 255.0 + insistence * 45.0,
+                    intensity: 0.58,
+                    duration: 2.4,
+                },
+                burst: None,
+                shimmer: Sweep::Double(1.4),
+            });
+            for _ in 0..3 {
+                self.spawn_ember(WorkPhase::Overdue3, insistence, false);
+            }
+        }
+    }
+
+    fn advance_patrol(&mut self, dt: f32, state: FramePhase, input: MotionInput) {
+        if input.dragging || input.hovered {
+            return;
+        }
+        if !state.patrolling() {
+            if self.patrol_current != 0.0 {
                 self.patrol_current *= (-dt * 5.0).exp();
                 if self.patrol_current.abs() <= 0.05 {
                     self.patrol_current = 0.0;
                 }
             }
+            return;
         }
+        if input.cursor_near {
+            return;
+        }
+        if self.patrol_t < 1.0 {
+            self.patrol_t = (self.patrol_t + dt / self.patrol_duration).min(1.0);
+            let e = ease_in_out_cubic(self.patrol_t);
+            self.patrol_current = self.patrol_start + (self.patrol_target - self.patrol_start) * e;
+        } else {
+            self.patrol_cooldown -= dt;
+            if self.patrol_cooldown <= 0.0 {
+                self.start_patrol(state.insistence, input.patrol_min, input.patrol_max);
+            }
+        }
+    }
 
-        // Advance active peek (smoothly damped; frozen while hovered so the capsule never escapes the cursor)
+    fn start_patrol(&mut self, insistence: f32, patrol_min: f32, patrol_max: f32) {
+        let span = (110.0 + insistence * 110.0).min((patrol_max - patrol_min) * 0.45);
+        let raw = if span > 24.0 {
+            let dir = if self.patrol_current > 10.0 {
+                -1.0
+            } else if self.patrol_current < -10.0 {
+                1.0
+            } else if self.next_f32() > 0.5 {
+                1.0
+            } else {
+                -1.0
+            };
+            let dist = (0.55 + 0.45 * self.next_f32()) * span;
+            (self.patrol_current + dir * dist).clamp(patrol_min, patrol_max)
+        } else {
+            0.0
+        };
+        self.patrol_start = self.patrol_current;
+        self.patrol_target = raw;
+        self.patrol_t = 0.0;
+        self.patrol_duration = 1.6 + self.next_f32() * 1.1;
+        self.patrol_cooldown = (11.0 - insistence * 4.5).max(5.5) + self.next_f32() * 4.0;
+    }
+
+    fn advance_peek(&mut self, dt: f32, input: MotionInput) {
+        let MotionInput { dragging, hovered, cursor_near, .. } = input;
         if dragging {
             self.peek = None;
             self.peek_inward = 0.0;
@@ -1266,72 +1473,59 @@ impl Animator {
                 self.peek_along = 0.0;
             }
         }
-        let (peek_inward, peek_along) = (self.peek_inward, self.peek_along);
+    }
 
-        // Advance liquid shimmer
-        let shimmer = self.advance_shimmer(dt);
-
-        // Advance ripples
+    fn advance_ripples(&mut self, dt: f32) {
         for ripple in &mut self.ripples {
             ripple.age += dt;
         }
         self.ripples.retain(|r| r.age < r.duration);
+    }
 
-        // Spawn & advance luminous embers in Golden final 30s, Overdue2/3, or Bedtime LastCall/PastBedtime
-        if !dragging {
-            let golden_final_30 = !bedtime_takeover
-                && phase == WorkPhase::Golden
-                && worked >= self.focus.golden_final_30_start_secs();
-            let bedtime_embers = match bedtime {
-                BedtimeVisual::LastCall { ratio } if ratio < 0.25 => {
-                    Some((if enhanced { 0.90 } else { 0.55 }, 3usize, finale_urgency))
-                }
-                BedtimeVisual::PastBedtime { intensity, .. } => Some((
-                    (0.55 + intensity * 0.75) * if enhanced { 1.25 } else { 1.0 },
-                    5usize,
-                    0.5 + 0.5 * intensity,
-                )),
-                _ => None,
-            };
-            let (spawn_rate, max_embers) = if let Some((rate, max_e, _)) = bedtime_embers {
-                (rate, max_e)
-            } else if bedtime_takeover {
-                (0.0, 0)
-            } else {
-                let rate = match phase {
-                    WorkPhase::Golden if golden_final_30 => if enhanced { 1.25 } else { 0.72 },
-                    WorkPhase::Overdue2 => if enhanced { 1.25 } else { 0.75 },
-                    WorkPhase::Overdue3 => {
-                        (2.6 + insistence * 2.4) * if enhanced { 1.25 } else { 1.0 }
-                    }
-                    _ => 0.0,
-                };
-                let max_e = match phase {
-                    WorkPhase::Golden if golden_final_30 => 4,
-                    WorkPhase::Overdue2 => 6,
-                    WorkPhase::Overdue3 => 16,
-                    _ => 0,
-                };
-                (rate, max_e)
-            };
-            if spawn_rate > 0.0 {
-                self.ember_accum += dt * spawn_rate;
-                while self.ember_accum >= 1.0 {
-                    self.ember_accum -= 1.0;
-                    if self.embers.len() < max_embers {
-                        if let Some((_, _, depth)) = bedtime_embers {
-                            self.spawn_twilight_ember(depth, enhanced);
-                        } else if golden_final_30 {
-                            self.spawn_golden_ember(finale_urgency, enhanced);
-                        } else {
-                            self.spawn_ember(phase, insistence, enhanced);
-                        }
-                    }
-                }
-            } else {
-                self.ember_accum = 0.0;
+    fn emit_ambient_embers(&mut self, dt: f32, state: FramePhase) {
+        let FramePhase { phase, enhanced, finale_urgency, insistence, .. } = state;
+        let (rate, limit, twilight_depth) = match state.bedtime {
+            BedtimeVisual::LastCall { ratio } if ratio < 0.25 => {
+                (if enhanced { 0.90 } else { 0.55 }, 3, Some(finale_urgency))
             }
+            BedtimeVisual::LastCall { .. } => (0.0, 0, None),
+            BedtimeVisual::PastBedtime { intensity, .. } => (
+                (0.55 + intensity * 0.75) * if enhanced { 1.25 } else { 1.0 },
+                5,
+                Some(0.5 + 0.5 * intensity),
+            ),
+            _ => match phase {
+                WorkPhase::Golden if state.golden_final_30 => {
+                    (if enhanced { 1.25 } else { 0.72 }, 4, None)
+                }
+                WorkPhase::Overdue2 => (if enhanced { 1.25 } else { 0.75 }, 6, None),
+                WorkPhase::Overdue3 => {
+                    ((2.6 + insistence * 2.4) * if enhanced { 1.25 } else { 1.0 }, 16, None)
+                }
+                _ => (0.0, 0, None),
+            },
+        };
+        if rate > 0.0 {
+            self.ember_accum += dt * rate;
+            while self.ember_accum >= 1.0 {
+                self.ember_accum -= 1.0;
+                if self.embers.len() >= limit {
+                    continue;
+                }
+                if let Some(depth) = twilight_depth {
+                    self.spawn_twilight_ember(depth, enhanced);
+                } else if state.golden_final_30 {
+                    self.spawn_golden_ember(finale_urgency, enhanced);
+                } else {
+                    self.spawn_ember(phase, insistence, enhanced);
+                }
+            }
+        } else {
+            self.ember_accum = 0.0;
         }
+    }
+
+    fn advance_embers(&mut self, dt: f32) {
         for ember in &mut self.embers {
             ember.age += dt;
             ember.inward += ember.v_inward * dt;
@@ -1341,66 +1535,43 @@ impl Animator {
             ember.v_inward *= (-dt * 0.45).exp();
         }
         self.embers.retain(|e| e.age < e.life);
+    }
 
-        // Compute breathing glow level
-        let enhanced_glow_mult = if enhanced { 1.32 } else { 1.0 };
-        let breath = match bedtime {
-            BedtimeVisual::LastCall { .. } => {
-                let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.24 + (0.44 + 0.18 * finale_urgency) * wave) * enhanced_glow_mult
-            }
-            BedtimeVisual::PastBedtime { intensity, .. } => {
-                let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.28 + 0.16 * intensity + 0.42 * wave) * enhanced_glow_mult
-            }
-            BedtimeVisual::WindDown if phase == WorkPhase::Work => {
-                let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                (0.10 + 0.22 * wave) * enhanced_glow_mult
-            }
-            _ => match phase {
-                WorkPhase::Work => 0.0,
-                WorkPhase::Golden => {
-                    // Smoothly accelerates from 4.0s meditative breath down to 1.35s warm pulse in the final 60s
-                    let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                    let base = 0.24 + 0.18 * finale_urgency;
-                    let amp = 0.52 + 0.24 * finale_urgency;
-                    (base + amp * wave) * enhanced_glow_mult
-                }
-                WorkPhase::Overdue1 => {
-                    // 3.1s deeper crimson breath
-                    let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
-                    (0.32 + 0.56 * wave) * enhanced_glow_mult
-                }
-                WorkPhase::Overdue2 => {
-                    // Heartbeat lub-dub over 2.3s
-                    let hb = heartbeat_wave(self.breath_phase);
-                    (0.36 + 0.68 * hb) * enhanced_glow_mult
-                }
-                WorkPhase::Overdue3 => {
-                    // Lively emphatic double-pulse over 1.75s..1.45s
-                    let hb = heartbeat_wave(self.breath_phase);
-                    (0.55 + (0.65 + insistence * 0.25) * hb) * enhanced_glow_mult
-                }
-            },
-        };
-
-        let hover_boost = ease_out_cubic(self.hover_t);
-        let glow_level = (breath + hover_boost * 0.28).min(1.5);
-
-        let (flash_level, flash_color) = if let Some(mut flash) = self.edge_flash {
+    fn advance_flash(&mut self, dt: f32) {
+        if let Some(flash) = &mut self.edge_flash {
             flash.age += dt;
             if flash.age >= flash.duration {
                 self.edge_flash = None;
-                (0.0, palette.glow)
-            } else {
-                let level = flash.sample();
-                self.edge_flash = Some(flash);
-                (level, flash.color)
             }
-        } else {
-            (0.0, palette.glow)
-        };
+        }
+    }
 
+    fn breathing_glow(&self, state: FramePhase) -> f32 {
+        let FramePhase { phase, bedtime, enhanced, finale_urgency, insistence, .. } = state;
+        let wave = || 0.5 - 0.5 * (self.breath_phase * TAU).cos();
+        let breath = match bedtime {
+            BedtimeVisual::LastCall { .. } => 0.24 + (0.44 + 0.18 * finale_urgency) * wave(),
+            BedtimeVisual::PastBedtime { intensity, .. } => 0.28 + 0.16 * intensity + 0.42 * wave(),
+            BedtimeVisual::WindDown if phase == WorkPhase::Work => 0.10 + 0.22 * wave(),
+            _ => match phase {
+                WorkPhase::Work => 0.0,
+                WorkPhase::Golden => {
+                    let base = 0.24 + 0.18 * finale_urgency;
+                    let amp = 0.52 + 0.24 * finale_urgency;
+                    base + amp * wave()
+                }
+                WorkPhase::Overdue1 => 0.32 + 0.56 * wave(),
+                WorkPhase::Overdue2 => 0.36 + 0.68 * heartbeat_wave(self.breath_phase),
+                WorkPhase::Overdue3 => {
+                    0.55 + (0.65 + insistence * 0.25) * heartbeat_wave(self.breath_phase)
+                }
+            },
+        };
+        breath * if enhanced { 1.32 } else { 1.0 }
+    }
+
+    fn edge_ribbon(&self, state: FramePhase) -> (f32, Rgb) {
+        let FramePhase { phase, bedtime, enhanced, insistence, .. } = state;
         let ambient_ribbon = match bedtime {
             BedtimeVisual::PastBedtime { intensity, .. } => {
                 let wave = 0.5 - 0.5 * (self.breath_phase * TAU).cos();
@@ -1424,21 +1595,36 @@ impl Animator {
             },
         }
         .min(0.95);
-        let (edge_ribbon, edge_ribbon_color) = if flash_level > ambient_ribbon {
-            (flash_level.min(0.95), flash_color)
-        } else {
-            (ambient_ribbon, palette.glow)
-        };
+        if let Some(flash) = self.edge_flash {
+            let level = flash.sample();
+            if level > ambient_ribbon {
+                return (level.min(0.95), flash.color);
+            }
+        }
+        (ambient_ribbon, self.last_palette.glow)
+    }
 
+    fn compose_frame(
+        &self,
+        state: FramePhase,
+        input: MotionInput,
+        shimmer: Option<f32>,
+    ) -> VisualFrame {
+        let FramePhase { worked, phase, bedtime, enhanced, finale_urgency, insistence, .. } = state;
+        let MotionInput { dragging, patrol_min, patrol_max, .. } = input;
+        let palette = self.last_palette;
+        let hover_boost = ease_out_cubic(self.hover_t);
+        let glow_level = (self.breathing_glow(state) + hover_boost * 0.28).min(1.5);
+        let (edge_ribbon, edge_ribbon_color) = self.edge_ribbon(state);
         let capsule_inward = if dragging {
             0.0
         } else {
-            self.base_inward + peek_inward
+            self.base_inward + self.peek_inward
         };
         let capsule_along = if dragging {
             0.0
         } else {
-            (self.patrol_current + peek_along).clamp(patrol_min, patrol_max)
+            (self.patrol_current + self.peek_along).clamp(patrol_min, patrol_max)
         };
 
         let fill_ratio = match bedtime {
@@ -1624,13 +1810,50 @@ impl Animator {
         Some(ease_in_out_cubic(pos))
     }
 
-    fn start_peek(&mut self, amplitude: f32, duration: f32, wiggle: f32) {
-        self.peek = Some(PeekAnim {
-            age: 0.0,
-            duration,
-            amplitude,
-            wiggle,
-        });
+    fn play_cue(&mut self, cue: Cue) {
+        // An omitted effect leaves any in-flight animation alone.
+        if let Some(peek) = cue.peek {
+            self.peek = Some(PeekAnim {
+                age: 0.0,
+                amplitude: peek.amplitude,
+                duration: peek.duration,
+                wiggle: peek.wiggle,
+            });
+        }
+
+        let (beats, spacing) = if let Some(burst) = cue.burst {
+            self.edge_flash = Some(EdgeFlash {
+                age: 0.0,
+                duration: burst.duration,
+                peak: burst.peak,
+                beats: burst.beats,
+                color: cue.color,
+            });
+            (burst.beats, burst.spacing)
+        } else {
+            (1, 0.0)
+        };
+        for beat in 0..beats {
+            if self.ripples.len() >= 8 {
+                self.ripples.remove(0);
+            }
+            let decay = 1.0 - 0.05 * beat as f32;
+            self.ripples.push(Ripple {
+                age: -(beat as f32 * spacing),
+                duration: cue.ripple.duration,
+                max_inward: cue.ripple.inward,
+                max_along: cue.ripple.along,
+                intensity: cue.ripple.intensity * decay,
+                color: cue.color,
+                origin_along_offset: self.patrol_current,
+            });
+        }
+
+        match cue.shimmer {
+            Sweep::Single(duration) => self.start_shimmer(duration, false),
+            Sweep::Double(duration) => self.start_shimmer(duration, true),
+            Sweep::None => (),
+        }
     }
 
     fn start_shimmer(&mut self, duration: f32, double_pass: bool) {
@@ -1639,74 +1862,6 @@ impl Animator {
             duration,
             double_pass,
         });
-    }
-
-    fn start_edge_flash(&mut self, color: Rgb, peak: f32, duration: f32, beats: u8) {
-        self.edge_flash = Some(EdgeFlash {
-            age: 0.0,
-            duration,
-            peak,
-            beats: beats.max(1),
-            color,
-        });
-    }
-
-    fn spawn_ripple(
-        &mut self,
-        color: Rgb,
-        max_inward: f32,
-        max_along: f32,
-        intensity: f32,
-        duration: f32,
-    ) {
-        self.spawn_delayed_ripple(0.0, color, max_inward, max_along, intensity, duration);
-    }
-
-    fn spawn_delayed_ripple(
-        &mut self,
-        delay: f32,
-        color: Rgb,
-        max_inward: f32,
-        max_along: f32,
-        intensity: f32,
-        duration: f32,
-    ) {
-        if self.ripples.len() >= 8 {
-            self.ripples.remove(0);
-        }
-        self.ripples.push(Ripple {
-            age: -delay.max(0.0),
-            duration,
-            max_inward,
-            max_along,
-            intensity,
-            color,
-            origin_along_offset: self.patrol_current,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_ripple_burst(
-        &mut self,
-        beats: u8,
-        spacing: f32,
-        color: Rgb,
-        max_inward: f32,
-        max_along: f32,
-        intensity: f32,
-        duration: f32,
-    ) {
-        for beat in 0..beats.max(1) {
-            let decay = 1.0 - 0.05 * beat as f32;
-            self.spawn_delayed_ripple(
-                beat as f32 * spacing,
-                color,
-                max_inward,
-                max_along,
-                intensity * decay,
-                duration,
-            );
-        }
     }
 
     fn spawn_ember(&mut self, phase: WorkPhase, insistence: f32, silent: bool) {
@@ -1968,20 +2123,28 @@ mod tests {
         let mut anim = Animator::new();
         assert!(!anim.needs_high_fps(300, false, false));
         assert!(anim.needs_high_fps(300, true, false));
-        assert!(anim.needs_high_fps(1020, false, false));
+        // Check cadence before any transient effect can keep the timer awake.
+        for worked in [1020, 1381, 1800, 2400] {
+            assert!(anim.needs_high_fps(worked, false, false), "worked={worked}");
+        }
 
-        anim.trigger_milestone(0, VisualCueLevel::Enhanced);
-        assert!(!anim.ripples().is_empty());
-        let frame = anim.step(
+        let overdue = Animator::new().step(
             0.08,
-            1020,
-            VisualCueLevel::Enhanced,
+            1381,
+            VisualCueLevel::Standard,
             false,
             false,
             false,
             -200.0,
             200.0,
         );
+        assert_eq!(overdue.phase, WorkPhase::Overdue1);
+        assert!(overdue.glow_level > 0.0 && overdue.aura_visible);
+
+        anim.trigger_milestone(MILESTONE_GOLDEN_ENTER, VisualCueLevel::Enhanced);
+        assert!(!anim.ripples().is_empty());
+        let frame =
+            anim.step(0.08, 1020, VisualCueLevel::Enhanced, false, false, false, -200.0, 200.0);
         assert!(frame.capsule_inward > 0.0);
         assert!(frame.aura_visible);
     }
@@ -2076,67 +2239,73 @@ mod tests {
 
     #[test]
     fn enhanced_mode_fills_golden_and_overdue1_periodic_blind_spots() {
-        // Mid-Golden (19:00): Enhanced emits a periodic pulse around 75s, Standard stays quiet.
-        let mut std_anim = Animator::new();
-        let mut enh_anim = Animator::new();
-        let (mut std_fired, mut enh_fired) = (false, false);
-        for _ in 0..800 {
-            std_anim.step(
-                0.10,
-                1140,
-                VisualCueLevel::Standard,
-                false,
-                false,
-                false,
-                -180.0,
-                180.0,
-            );
-            enh_anim.step(
-                0.10,
-                1140,
-                VisualCueLevel::Enhanced,
-                false,
-                false,
-                false,
-                -180.0,
-                180.0,
-            );
-            std_fired |= !std_anim.ripples().is_empty();
-            enh_fired |= !enh_anim.ripples().is_empty();
-        }
-        assert!(!std_fired);
-        assert!(enh_fired);
+        // An exact binary timestep keeps even the 160s interval frame-accurate.
+        const FPS: u64 = 16;
+        let periodic_cues = |level| {
+            let mut anim = Animator::new();
+            let mut cues = Vec::new();
+            for worked in 900..1720 {
+                // As in the widget, the Overdue cue fires at the limit, while
+                // the work phase remains Golden until the following second.
+                let milestone = match worked {
+                    1020 => Some(MILESTONE_GOLDEN_ENTER),
+                    1200 => Some(MILESTONE_OPTIMAL),
+                    1320 => Some(MILESTONE_GOLDEN_LAST_MIN),
+                    1350 => Some(MILESTONE_GOLDEN_LAST_30S),
+                    1380 => Some(MILESTONE_OVERDUE),
+                    _ => None,
+                };
+                if let Some(index) = milestone {
+                    anim.trigger_milestone(index, level);
+                }
+                for tick in 1..=FPS {
+                    // Count only bursts queued by step, never a milestone or a delayed beat.
+                    let before = anim.ripples().len();
+                    let frame = anim.step(
+                        1.0 / FPS as f32,
+                        worked,
+                        level,
+                        false,
+                        false,
+                        false,
+                        -180.0,
+                        180.0,
+                    );
+                    if worked < 1020 {
+                        assert_eq!(frame.phase, WorkPhase::Work);
+                        assert!(anim.ripples().is_empty());
+                        assert!(!frame.aura_visible && frame.shimmer.is_none());
+                    }
+                    if anim.ripples().len() > before {
+                        assert_eq!(tick, FPS, "off-second cue at {worked}s, tick {tick}");
+                        cues.push((worked + 1, anim.ripples().len() - before));
+                    }
+                }
+            }
+            cues
+        };
 
-        // Overdue1 (25:00): Enhanced fires a multi-beat pulse within 70s, while Standard waits 160s.
-        let mut std_ov = Animator::new();
-        let mut enh_ov = Animator::new();
-        let (mut std_ov_fired, mut enh_ov_beats) = (false, 0usize);
-        for _ in 0..700 {
-            std_ov.step(
-                0.10,
-                1500,
-                VisualCueLevel::Standard,
-                false,
-                false,
-                false,
-                -180.0,
-                180.0,
-            );
-            enh_ov.step(
-                0.10,
-                1500,
-                VisualCueLevel::Enhanced,
-                false,
-                false,
-                false,
-                -180.0,
-                180.0,
-            );
-            std_ov_fired |= !std_ov.ripples().is_empty();
-            enh_ov_beats = enh_ov_beats.max(enh_ov.ripples().len());
-        }
-        assert!(!std_ov_fired);
-        assert_eq!(enh_ov_beats, 2);
+        // Both levels pulse every 15s in the final 30s. The optimal-rest
+        // milestone restarts Enhanced's 75s cadence; Overdue uses 65s vs 160s.
+        assert_eq!(
+            periodic_cues(VisualCueLevel::Standard),
+            [(1365, 1), (1380, 1), (1540, 1), (1700, 1)]
+        );
+        assert_eq!(
+            periodic_cues(VisualCueLevel::Enhanced),
+            [
+                (1095, 1),
+                (1170, 1),
+                (1275, 1),
+                (1365, 2),
+                (1380, 2),
+                (1445, 2),
+                (1510, 2),
+                (1575, 2),
+                (1640, 2),
+                (1705, 2),
+            ]
+        );
     }
 
     #[test]

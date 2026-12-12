@@ -47,25 +47,55 @@ const CURTAIN_BUTTON_WIDTH: f32 = 200.0;
 const CURTAIN_BUTTON_HEIGHT: f32 = 46.0;
 const CURTAIN_BUTTON_GAP: f32 = 14.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CurtainInteraction {
+    #[default]
+    Idle,
+    ShutdownPressed,
+    ShutdownCountdown {
+        started: u64,
+    },
+    SnoozeHold {
+        started: u64,
+        via_mouse: bool,
+    },
+}
+
+use CurtainInteraction::{Idle, ShutdownCountdown, ShutdownPressed, SnoozeHold};
+
+impl CurtainInteraction {
+    fn shutdown_start(self) -> Option<u64> {
+        match self {
+            ShutdownCountdown { started } => Some(started),
+            _ => None,
+        }
+    }
+
+    fn snooze_start(self) -> Option<u64> {
+        match self {
+            SnoozeHold { started, .. } => Some(started),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct CurtainState {
     pub(super) active: bool,
-    pub(super) opened_at: u64,
-    pub(super) snooze_hold_started: Option<u64>,
-    pub(super) snooze_hold_mouse: bool,
-    pub(super) snooze_hold_progress: f32,
-    pub(super) snooze_hover: bool,
-    pub(super) shutdown_hover: bool,
-    pub(super) shutdown_pressed: bool,
-    pub(super) shutdown_countdown_started: Option<u64>,
+    opened_at: u64,
+    interaction: CurtainInteraction,
+    snooze_hold_progress: f32,
+    snooze_hover: bool,
+    shutdown_hover: bool,
     pub(super) shutdown_grace_until: Option<u64>,
 }
 
 impl CurtainState {
     pub(super) fn is_animating(&self) -> bool {
-        self.snooze_hold_started.is_some()
-            || self.snooze_hold_progress > 0.001
-            || self.shutdown_countdown_started.is_some()
+        matches!(
+            self.interaction,
+            SnoozeHold { .. } | ShutdownCountdown { .. }
+        ) || self.snooze_hold_progress > 0.001
     }
 
     pub(super) fn in_shutdown_grace(&self, tick_now: u64) -> bool {
@@ -73,13 +103,10 @@ impl CurtainState {
     }
 
     fn reset_interaction(&mut self) {
-        self.snooze_hold_started = None;
-        self.snooze_hold_mouse = false;
+        self.interaction = Idle;
         self.snooze_hold_progress = 0.0;
         self.snooze_hover = false;
         self.shutdown_hover = false;
-        self.shutdown_pressed = false;
-        self.shutdown_countdown_started = None;
     }
 }
 
@@ -111,7 +138,7 @@ impl CurtainContent {
         tick_now: u64,
     ) -> Self {
         let (shutdown_remaining_secs, shutdown_step) =
-            match shutdown_countdown_state(curtain.shutdown_countdown_started, tick_now) {
+            match shutdown_countdown_state(curtain.interaction.shutdown_start(), tick_now) {
                 Some((secs, ratio)) => (
                     secs,
                     (ratio.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round() as u16,
@@ -130,7 +157,7 @@ impl CurtainContent {
             hold_step: (curtain.snooze_hold_progress.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round()
                 as u16,
             shutdown_hover: curtain.shutdown_hover,
-            shutdown_pressed: curtain.shutdown_pressed,
+            shutdown_pressed: curtain.interaction == ShutdownPressed,
             shutdown_remaining_secs,
             shutdown_step,
         }
@@ -463,20 +490,19 @@ impl App {
             if self.overlay_alpha < 1.0 {
                 self.overlay_alpha = (self.overlay_alpha + dt / 0.36).min(1.0);
             }
-            if shutdown_confirmed(self.curtain.shutdown_countdown_started, tick_now) {
+            if shutdown_confirmed(self.curtain.interaction.shutdown_start(), tick_now) {
                 self.commit_bedtime_shutdown(tick_now);
                 return true;
             }
-            if self.curtain.snooze_hold_started.is_some() && !self.snooze_input_active() {
-                self.cancel_snooze_hold();
+            if let SnoozeHold { via_mouse, .. } = self.curtain.interaction
+                && !self.snooze_input_active(via_mouse)
+            {
+                self.cancel_curtain_interaction();
             }
-            self.curtain.snooze_hold_progress = snooze_progress(
-                self.curtain.snooze_hold_progress,
-                self.curtain.snooze_hold_started,
-                tick_now,
-                dt,
-            );
-            if snooze_confirmed(self.curtain.snooze_hold_started, tick_now) {
+            let start = self.curtain.interaction.snooze_start();
+            self.curtain.snooze_hold_progress =
+                snooze_progress(self.curtain.snooze_hold_progress, start, tick_now, dt);
+            if snooze_confirmed(start, tick_now) {
                 self.commit_bedtime_snooze();
                 return true;
             }
@@ -737,7 +763,7 @@ impl App {
         self.sync_window_events();
         if self.session_locked
             || self.display_off
-            || self.curtain.shutdown_countdown_started.is_none()
+            || !matches!(self.curtain.interaction, ShutdownCountdown { .. })
             || unsafe { GetForegroundWindow() != self.overlay || GetFocus() != self.overlay }
         {
             self.cancel_shutdown_countdown();
@@ -1248,20 +1274,31 @@ impl App {
         }
     }
 
-    fn cancel_snooze_hold(&mut self) {
-        self.curtain.snooze_hold_started = None;
-        self.curtain.snooze_hold_mouse = false;
+    fn cancel_curtain_interaction(&mut self) {
+        self.curtain.interaction = Idle;
         self.release_overlay_capture();
     }
 
-    pub(super) fn cancel_shutdown_countdown(&mut self) {
-        self.curtain.shutdown_countdown_started = None;
-        self.curtain.shutdown_pressed = false;
+    pub(super) fn cancel_shutdown_countdown(&mut self) -> bool {
+        if matches!(
+            self.curtain.interaction,
+            ShutdownPressed | ShutdownCountdown { .. }
+        ) {
+            self.cancel_curtain_interaction();
+            true
+        } else {
+            false
+        }
     }
 
     fn shutdown_hit(&self, point: POINT) -> bool {
         let viewport = &self.shade.as_ref().unwrap().viewport;
-        viewport.hits(viewport.shutdown_button(), point)
+        let rect = viewport.shutdown_button();
+        let (x, y) = viewport.logical_point(point);
+        let radius = rect.Height * 0.5;
+        let dx = x - x.clamp(rect.X + radius, rect.X + rect.Width - radius);
+        let dy = y - (rect.Y + radius);
+        dx * dx + dy * dy < radius * radius
     }
 
     fn snooze_hit(&self, point: POINT) -> bool {
@@ -1274,9 +1311,29 @@ impl App {
         viewport.hits(viewport.close_button(), point)
     }
 
-    fn snooze_input_active(&self) -> bool {
+    fn begin_snooze_hold(&mut self, via_mouse: bool) {
+        let started = now();
+        if matches!(self.curtain.interaction, SnoozeHold { .. })
+            || !curtain_interact_ready(self.curtain.opened_at, started)
+        {
+            return;
+        }
+        self.curtain.interaction = SnoozeHold { started, via_mouse };
+        if via_mouse {
+            self.curtain.snooze_hover = true;
+            unsafe {
+                SetForegroundWindow(self.overlay);
+                SetFocus(self.overlay);
+                SetCapture(self.overlay);
+            }
+        }
+        self.update_timer_cadence();
+        self.draw_bedtime_curtain(started);
+    }
+
+    fn snooze_input_active(&self, via_mouse: bool) -> bool {
         unsafe {
-            if self.curtain.snooze_hold_mouse {
+            if via_mouse {
                 let mut point = POINT::default();
                 GetCapture() == self.overlay
                     && GetCursorPos(&mut point) != 0
@@ -1309,119 +1366,81 @@ impl App {
             }
             WM_LBUTTONDOWN if self.curtain.active && self.shutdown_hit(message.pt) => {
                 let tick = now();
-                if self.curtain.shutdown_countdown_started.is_some() {
-                    self.cancel_shutdown_countdown();
-                    self.update_timer_cadence();
-                    self.draw_bedtime_curtain(tick);
+                if matches!(self.curtain.interaction, ShutdownCountdown { .. }) {
+                    self.cancel_curtain_interaction();
                 } else if curtain_interact_ready(self.curtain.opened_at, tick) {
-                    self.cancel_snooze_hold();
-                    self.curtain.shutdown_pressed = true;
+                    self.cancel_curtain_interaction();
+                    self.curtain.interaction = ShutdownPressed;
                     self.curtain.shutdown_hover = true;
                     unsafe {
                         SetForegroundWindow(self.overlay);
                         SetFocus(self.overlay);
                     }
-                    self.update_timer_cadence();
-                    self.draw_bedtime_curtain(tick);
-                }
-            }
-            WM_LBUTTONDOWN if self.curtain.active && self.snooze_hit(message.pt) => {
-                let tick = now();
-                if !curtain_interact_ready(self.curtain.opened_at, tick) {
+                } else {
                     return;
                 }
-                let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
-                    || self.curtain.shutdown_pressed;
-                self.cancel_shutdown_countdown();
-                if self.curtain.snooze_hold_started.is_none() {
-                    self.curtain.snooze_hold_started = Some(tick);
-                    self.curtain.snooze_hold_mouse = true;
-                    self.curtain.snooze_hover = true;
-                    unsafe {
-                        SetForegroundWindow(self.overlay);
-                        SetFocus(self.overlay);
-                        SetCapture(self.overlay);
-                    }
-                    self.update_timer_cadence();
-                    self.draw_bedtime_curtain(tick);
-                } else if had_shutdown {
-                    self.update_timer_cadence();
-                    self.draw_bedtime_curtain(tick);
-                }
+                self.update_timer_cadence();
+                self.draw_bedtime_curtain(tick);
+            }
+            WM_LBUTTONDOWN if self.curtain.active && self.snooze_hit(message.pt) => {
+                self.begin_snooze_hold(true);
             }
             WM_LBUTTONUP if self.curtain.active => {
                 let tick = now();
-                let mut changed = false;
-                if self.curtain.shutdown_pressed {
-                    self.curtain.shutdown_pressed = false;
-                    changed = true;
-                    if self.shutdown_hit(message.pt)
-                        && self.curtain.shutdown_countdown_started.is_none()
-                    {
-                        self.cancel_snooze_hold();
-                        self.curtain.shutdown_countdown_started = Some(tick);
+                match self.curtain.interaction {
+                    ShutdownPressed if self.shutdown_hit(message.pt) => {
+                        self.curtain.interaction = ShutdownCountdown { started: tick };
                     }
-                }
-                if self.curtain.snooze_hold_mouse {
-                    let release_tick = event_tick(message.time, tick);
-                    if snooze_confirmed(self.curtain.snooze_hold_started, release_tick)
-                        && self.snooze_hit(message.pt)
-                    {
-                        self.commit_bedtime_snooze();
-                        return;
+                    ShutdownPressed => self.cancel_curtain_interaction(),
+                    SnoozeHold {
+                        started,
+                        via_mouse: true,
+                    } => {
+                        if snooze_confirmed(Some(started), event_tick(message.time, tick))
+                            && self.snooze_hit(message.pt)
+                        {
+                            self.commit_bedtime_snooze();
+                            return;
+                        }
+                        self.cancel_curtain_interaction();
                     }
-                    self.cancel_snooze_hold();
-                    changed = true;
+                    _ => return,
                 }
-                if changed {
-                    self.update_timer_cadence();
-                    self.draw_bedtime_curtain(tick);
-                }
+                self.update_timer_cadence();
+                self.draw_bedtime_curtain(tick);
             }
             WM_CLOSE | CLOSE | BLUR | CANCEL_DRAG if self.curtain.active => {
-                let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
-                    || self.curtain.shutdown_pressed;
-                self.cancel_snooze_hold();
-                self.cancel_shutdown_countdown();
+                self.cancel_curtain_interaction();
                 self.update_timer_cadence();
-                if had_shutdown {
-                    self.draw_bedtime_curtain(now());
-                }
+                self.draw_bedtime_curtain(now());
             }
             WM_LBUTTONUP if self.rest.is_some() && self.close_hit(message.pt) => {
                 self.finish_rest(now(), false);
             }
-            WM_MOUSEMOVE if self.curtain.active => {
-                let snooze_hover = self.snooze_hit(message.pt);
-                let shutdown_hover = self.shutdown_hit(message.pt);
-                if self.curtain.snooze_hold_mouse && !snooze_hover {
-                    self.cancel_snooze_hold();
+            WM_MOUSEMOVE | WM_MOUSELEAVE if self.curtain.active => {
+                let moving = message.message == WM_MOUSEMOVE;
+                let snooze_hover = moving && self.snooze_hit(message.pt);
+                let shutdown_hover = moving && self.shutdown_hit(message.pt);
+                let cancel = match self.curtain.interaction {
+                    SnoozeHold {
+                        via_mouse: true, ..
+                    } => !snooze_hover,
+                    ShutdownPressed => !shutdown_hover,
+                    _ => false,
+                };
+                if cancel {
+                    self.cancel_curtain_interaction();
                     self.update_timer_cadence();
                 }
-                let pressed_cleared = self.curtain.shutdown_pressed && !shutdown_hover;
-                if pressed_cleared {
-                    self.curtain.shutdown_pressed = false;
+                if moving {
+                    self.track_overlay_hover(snooze_hover || shutdown_hover);
                 }
-                self.track_overlay_hover(snooze_hover || shutdown_hover);
-                if self.curtain.snooze_hover != snooze_hover
+                if cancel
+                    || self.curtain.snooze_hover != snooze_hover
                     || self.curtain.shutdown_hover != shutdown_hover
-                    || pressed_cleared
                 {
                     self.curtain.snooze_hover = snooze_hover;
                     self.curtain.shutdown_hover = shutdown_hover;
-                    self.draw_bedtime_curtain(now());
-                }
-            }
-            WM_MOUSELEAVE if self.curtain.active => {
-                if self.curtain.snooze_hold_mouse {
-                    self.cancel_snooze_hold();
-                    self.update_timer_cadence();
-                }
-                let was_pressed = self.curtain.shutdown_pressed;
-                self.curtain.shutdown_pressed = false;
-                if self.curtain.snooze_hover || self.curtain.shutdown_hover || was_pressed {
-                    self.curtain.snooze_hover = false;
-                    self.curtain.shutdown_hover = false;
                     self.draw_bedtime_curtain(now());
                 }
             }
@@ -1438,42 +1457,28 @@ impl App {
                 self.draw_overlay();
             }
             WM_KEYDOWN if self.curtain.active && message.wParam as u16 == VK_ESCAPE => {
-                if self.curtain.shutdown_countdown_started.is_some()
-                    || self.curtain.shutdown_pressed
-                {
-                    self.cancel_shutdown_countdown();
+                if self.cancel_shutdown_countdown() {
                     self.update_timer_cadence();
                     self.draw_bedtime_curtain(now());
                 }
             }
             WM_KEYDOWN if self.curtain.active && message.wParam as u16 == VK_SPACE => {
-                let is_repeat = (message.lParam & (1 << 30)) != 0;
-                let tick = now();
-                if !is_repeat
-                    && self.curtain.snooze_hold_started.is_none()
-                    && curtain_interact_ready(self.curtain.opened_at, tick)
-                {
-                    let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
-                        || self.curtain.shutdown_pressed;
-                    self.cancel_shutdown_countdown();
-                    self.curtain.snooze_hold_started = Some(tick);
-                    self.update_timer_cadence();
-                    if had_shutdown {
-                        self.draw_bedtime_curtain(tick);
-                    }
+                if message.lParam & (1 << 30) == 0 {
+                    self.begin_snooze_hold(false);
                 }
             }
-            WM_KEYUP
-                if self.curtain.active
-                    && message.wParam as u16 == VK_SPACE
-                    && !self.curtain.snooze_hold_mouse =>
-            {
-                let release_tick = event_tick(message.time, now());
-                if snooze_confirmed(self.curtain.snooze_hold_started, release_tick) {
-                    self.commit_bedtime_snooze();
-                } else {
-                    self.cancel_snooze_hold();
-                    self.update_timer_cadence();
+            WM_KEYUP if self.curtain.active && message.wParam as u16 == VK_SPACE => {
+                if let SnoozeHold {
+                    started,
+                    via_mouse: false,
+                } = self.curtain.interaction
+                {
+                    if snooze_confirmed(Some(started), event_tick(message.time, now())) {
+                        self.commit_bedtime_snooze();
+                    } else {
+                        self.cancel_curtain_interaction();
+                        self.update_timer_cadence();
+                    }
                 }
             }
             _ => (),
@@ -1485,7 +1490,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::bedtime::BedtimeConfig;
-    use crate::native::tests::{send_display_state, take_posted, with_test_app};
+    use crate::native::tests::{pixel_contrast, send_display_state, take_posted, with_test_app};
     use windows_sys::Win32::System::SystemServices::{PowerMonitorOff, PowerMonitorOn};
 
     fn with_curtain(test: impl FnOnce(&mut App)) {
@@ -1515,16 +1520,21 @@ mod tests {
                 (WM_CANCELMODE, CANCEL_DRAG),
                 (WM_KILLFOCUS, BLUR),
             ] {
-                for pressed in [false, true] {
-                    app.curtain.shutdown_pressed = pressed;
-                    app.curtain.shutdown_countdown_started = (!pressed).then(now);
+                for interaction in [
+                    ShutdownPressed,
+                    ShutdownCountdown { started: now() },
+                    SnoozeHold {
+                        started: now(),
+                        via_mouse: false,
+                    },
+                ] {
+                    app.curtain.interaction = interaction;
                     unsafe {
                         SendMessageW(app.overlay, input, 0, 0);
                     }
                     app.overlay_event(&take_posted(app.overlay, posted));
                     assert!(app.curtain.active);
-                    assert!(!app.curtain.shutdown_pressed);
-                    assert_eq!(app.curtain.shutdown_countdown_started, None);
+                    assert_eq!(app.curtain.interaction, Idle);
                 }
             }
         });
@@ -1533,7 +1543,7 @@ mod tests {
     #[test]
     fn lock_and_display_off_disarm_even_if_the_display_recovers_before_sync() {
         with_curtain(|app| {
-            app.curtain.shutdown_countdown_started = Some(now());
+            app.curtain.interaction = ShutdownCountdown { started: now() };
             unsafe {
                 SendMessageW(
                     app.monitor,
@@ -1544,7 +1554,7 @@ mod tests {
             }
             app.sync_window_events();
             assert!(app.session_locked && app.curtain.active);
-            assert_eq!(app.curtain.shutdown_countdown_started, None);
+            assert_eq!(app.curtain.interaction, Idle);
             unsafe {
                 SendMessageW(
                     app.monitor,
@@ -1555,18 +1565,47 @@ mod tests {
             }
             app.sync_window_events();
             for recovered in [false, true] {
-                app.curtain.shutdown_countdown_started = Some(now());
+                app.curtain.interaction = ShutdownCountdown { started: now() };
                 send_display_state(app.monitor, PowerMonitorOff);
                 if recovered {
                     send_display_state(app.monitor, PowerMonitorOn);
                 }
                 app.sync_window_events();
                 assert_eq!(app.display_off, !recovered);
-                assert_eq!(app.curtain.shutdown_countdown_started, None);
+                assert_eq!(app.curtain.interaction, Idle);
                 assert!(app.curtain.active);
                 send_display_state(app.monitor, PowerMonitorOn);
                 app.sync_window_events();
             }
+        });
+    }
+
+    #[test]
+    fn shutdown_requires_a_press_and_release_inside_the_pill() {
+        with_curtain(|app| {
+            let corner = POINT { x: 194, y: 451 };
+            let inside = POINT { x: 196, y: 473 };
+            let viewport = &app.shade.as_ref().unwrap().viewport;
+            assert!(viewport.hits(viewport.shutdown_button(), corner));
+            assert!(!app.shutdown_hit(corner));
+            assert!(app.shutdown_hit(inside));
+            let click = |app: &mut App, down, up| {
+                for (message, pt) in [(WM_LBUTTONDOWN, down), (WM_LBUTTONUP, up)] {
+                    app.overlay_event(&MSG {
+                        message,
+                        pt,
+                        ..Default::default()
+                    });
+                }
+            };
+            click(app, corner, inside);
+            assert_eq!(app.curtain.interaction, Idle);
+            click(app, inside, corner);
+            assert_eq!(app.curtain.interaction, Idle);
+            click(app, inside, inside);
+            assert!(matches!(app.curtain.interaction, ShutdownCountdown { .. }));
+            click(app, inside, inside);
+            assert_eq!(app.curtain.interaction, Idle);
         });
     }
 
@@ -1587,7 +1626,7 @@ mod tests {
                         pt: release.pt,
                         ..Default::default()
                     });
-                    assert!(app.curtain.snooze_hold_started.is_none());
+                    assert_eq!(app.curtain.interaction, Idle);
                     // Past the open guard, mouse press starts a real hold.
                     app.curtain.opened_at = now() - CURTAIN_INTERACT_GUARD_TICKS - 1;
                     app.overlay_event(&MSG {
@@ -1595,18 +1634,24 @@ mod tests {
                         pt: release.pt,
                         ..Default::default()
                     });
-                    assert!(app.curtain.snooze_hold_started.is_some());
-                    assert!(app.curtain.snooze_hold_mouse);
-                    app.cancel_snooze_hold();
+                    assert!(matches!(
+                        app.curtain.interaction,
+                        SnoozeHold {
+                            via_mouse: true,
+                            ..
+                        }
+                    ));
+                    app.cancel_curtain_interaction();
                 } else {
                     release.wParam = VK_SPACE as usize;
                 }
                 // A physically short 1.4s release delayed 200ms in the queue must not commit.
                 let stalled_time = unsafe { GetTickCount().wrapping_sub(200) };
                 if stalled_time != 0 {
-                    app.curtain.snooze_hold_mouse = mouse;
-                    app.curtain.snooze_hold_started =
-                        Some(now().saturating_sub(HOLD_CONFIRM_TICKS + 1_000_000));
+                    app.curtain.interaction = SnoozeHold {
+                        started: now().saturating_sub(HOLD_CONFIRM_TICKS + 1_000_000),
+                        via_mouse: mouse,
+                    };
                     app.overlay_event(&MSG {
                         time: stalled_time,
                         ..release
@@ -1615,11 +1660,13 @@ mod tests {
                     assert!(app.bedtime_snooze_until.is_none());
                 }
                 for elapsed in [0, HOLD_CONFIRM_TICKS + 1] {
-                    app.curtain.snooze_hold_mouse = mouse;
-                    app.curtain.snooze_hold_started = Some(now() - elapsed);
+                    app.curtain.interaction = SnoozeHold {
+                        started: now() - elapsed,
+                        via_mouse: mouse,
+                    };
                     app.overlay_event(&release);
                     assert_eq!(app.curtain.active, elapsed == 0);
-                    assert!(app.curtain.snooze_hold_started.is_none());
+                    assert_eq!(app.curtain.interaction, Idle);
                     assert_eq!(app.bedtime_snooze_until.is_some(), elapsed != 0);
                 }
                 assert_eq!(app.bedtime_snooze_count, 1);
@@ -1631,12 +1678,13 @@ mod tests {
     fn commit_bedtime_shutdown_refuses_without_overlay_focus_or_when_locked() {
         with_curtain(|app| {
             let tick = now();
-            app.curtain.shutdown_countdown_started =
-                Some(tick.saturating_sub(SHUTDOWN_COUNTDOWN_TICKS + 1));
+            app.curtain.interaction = ShutdownCountdown {
+                started: tick.saturating_sub(SHUTDOWN_COUNTDOWN_TICKS + 1),
+            };
             // Test window is not foreground/focused, so commit must disarm instead of shutting down.
             app.commit_bedtime_shutdown(tick);
             assert!(app.curtain.active);
-            assert!(app.curtain.shutdown_countdown_started.is_none());
+            assert_eq!(app.curtain.interaction, Idle);
             assert!(app.curtain.shutdown_grace_until.is_none());
         });
     }
@@ -1763,7 +1811,7 @@ mod tests {
                 10,
                 10,
                 &CurtainState {
-                    shutdown_pressed: true,
+                    interaction: ShutdownPressed,
                     ..base_state
                 },
                 0,
@@ -1776,7 +1824,7 @@ mod tests {
                 10,
                 10,
                 &CurtainState {
-                    shutdown_countdown_started: Some(1_000_000),
+                    interaction: ShutdownCountdown { started: 1_000_000 },
                     ..base_state
                 },
                 1_300_000,
@@ -2016,18 +2064,46 @@ mod tests {
             shutdown_remaining_secs: 0,
             shutdown_step: 0,
         };
-        App::paint_bedtime_curtain(&overlay, idle);
-        let pressed = CurtainContent {
+        let paint = |content| {
+            App::paint_bedtime_curtain(&overlay, content);
+            [
+                overlay.viewport.shutdown_button(),
+                overlay.viewport.snooze_button(),
+            ]
+            .map(|rect| pixel_contrast(&overlay.surface, rect.X + 24.0, rect.Y + 12.0))
+        };
+        let base = paint(idle);
+        let pressed = paint(CurtainContent {
             shutdown_pressed: true,
             ..idle
-        };
-        App::paint_bedtime_curtain(&overlay, pressed);
-        let countdown = CurtainContent {
+        });
+        let countdown = paint(CurtainContent {
             shutdown_remaining_secs: 2,
             shutdown_step: 667,
             ..idle
-        };
-        App::paint_bedtime_curtain(&overlay, countdown);
+        });
+        let hold = paint(CurtainContent {
+            hold_step: 500,
+            ..idle
+        });
+        assert_ne!(pressed[0], base[0]);
+        assert_ne!(countdown[0], base[0]);
+        assert_ne!(countdown[0], pressed[0]);
+        assert_eq!(countdown[1], base[1]);
+        assert_eq!(hold[0], base[0]);
+        assert_ne!(hold[1], base[1]);
+        // At 5% progress the fill has not yet reached the sample on either pill.
+        let low = paint(CurtainContent {
+            shutdown_remaining_secs: 1,
+            shutdown_step: 50,
+            ..idle
+        });
+        assert_ne!(low[0], countdown[0]);
+        let early_hold = paint(CurtainContent {
+            hold_step: 50,
+            ..idle
+        });
+        assert_ne!(early_hold[1], hold[1]);
     }
 
     #[test]

@@ -120,33 +120,32 @@ fn focus_and_short_rest_stepper_fit() {
 #[test]
 fn focus_scrolled_on_small_work_area() {
     let _gdiplus = GdiPlus::start().unwrap();
-    let mut scene = Scene::new(SettingsTab::Focus);
-    scene.state.win_h = fitted_win_height(648, 1.5);
-    let top = scene.render(1.5);
-    assert!(scene.state.max_scroll() > 0.0);
-    assert_eq!(scene.state.scroll_y, 0.0);
-    scene.state.scroll_target = scene.state.max_scroll();
-    let bottom = scene.render(1.5);
-    assert_eq!(scene.state.scroll_y, scene.state.max_scroll());
-    scene
-        .failures
-        .extend(TextAudit::violations("Focus top @1.5", &top, &[], &[]));
-    scene.failures.extend(TextAudit::violations(
-        "Focus bottom @1.5",
-        &bottom,
-        &[],
-        &[],
-    ));
-    assert_eq!(top.len(), bottom.len());
-    for (a, b) in top.iter().zip(&bottom) {
-        assert_eq!(a.text, b.text);
-        assert!(
-            (a.fully_onscreen && a.ink_pixels > 0) || (b.fully_onscreen && b.ink_pixels > 0),
-            "{:?} never fully visible",
-            a.text
-        );
+    for scale in [1.5, 2.0] {
+        let mut scene = Scene::new(SettingsTab::Focus);
+        scene.state.win_h = fitted_win_height(648, scale);
+        let top = scene.render(scale);
+        assert!(scene.state.max_scroll() > 0.0);
+        assert_eq!(scene.state.scroll_y, 0.0);
+        scene.state.scroll_target = scene.state.max_scroll();
+        let bottom = scene.render(scale);
+        assert_eq!(scene.state.scroll_y, scene.state.max_scroll());
+        for (position, calls) in [("top", &top), ("bottom", &bottom)] {
+            let name = format!("Focus {position} @{scale}");
+            scene
+                .failures
+                .extend(TextAudit::violations(&name, calls, &[], &[]));
+        }
+        assert_eq!(top.len(), bottom.len());
+        for (a, b) in top.iter().zip(&bottom) {
+            assert_eq!(a.text, b.text);
+            assert!(
+                (a.fully_onscreen && a.ink_pixels > 0) || (b.fully_onscreen && b.ink_pixels > 0),
+                "{:?} never fully visible at {scale}x",
+                a.text
+            );
+        }
+        scene.assert_legible();
     }
-    scene.assert_legible();
 }
 
 #[test]

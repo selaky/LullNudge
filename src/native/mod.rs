@@ -244,6 +244,7 @@ struct App {
     session: Session,
     rest: Option<(Rest, u64)>,
     config: AppConfig,
+    save_config: fn(&AppConfig) -> Result<(), String>,
     bedtime: BedtimeSnapshot,
     bedtime_night_id: Option<i64>,
     bedtime_prev_stage: u8,
@@ -294,7 +295,7 @@ struct App {
 impl App {
     fn apply_config(&mut self, mut next: AppConfig) -> Result<(), String> {
         next.normalize();
-        next.save()?;
+        (self.save_config)(&next)?;
         let previous = self.config;
         self.config = next;
         let tick_now = now();
@@ -595,7 +596,11 @@ impl App {
 
         if !self.curtain.in_shutdown_grace(tick_now) && tick_now >= self.next_update_check {
             self.next_update_check = tick_now + updater::PERIODIC_CHECK_INTERVAL_TICKS;
+            self.settings_state.update_error = None;
             self.updater.check(false);
+            if self.settings_state.shown {
+                self.draw_settings(tick_now);
+            }
         }
 
         self.apply_bedtime(tick_now, true);
@@ -994,6 +999,7 @@ impl WindowClass {
             session: Session::default(),
             rest: None,
             config,
+            save_config: AppConfig::save,
             bedtime,
             bedtime_night_id: Some(bedtime.night_id),
             bedtime_prev_stage,
@@ -1111,6 +1117,7 @@ mod tests {
         config.bedtime.enabled = false;
         config.cues.sound_enabled = false;
         let (_windows, mut app) = class.create_app(config).unwrap();
+        app.save_config = |_| panic!("unexpected config save");
         SESSION_LOCKED.store(false, Relaxed);
         DISPLAY_OFF.store(false, Relaxed);
         LOCK_SEEN.store(false, Relaxed);
@@ -1121,6 +1128,31 @@ mod tests {
         INTERRUPTION_END_UPTIME_MS.store(0, Relaxed);
         LAYOUT_DIRTY.store(false, Relaxed);
         test(&mut app);
+    }
+
+    // The text audit samples the actual DIB pixels under the ink. Clip a fixed
+    // white probe to one row to compare even the thin countdown bar across paints.
+    pub(super) fn pixel_contrast(surface: &Surface, x: f32, y: f32) -> f64 {
+        surface.enable_text_audit();
+        surface.clip_rect(x - 4.0, y, 8.0, 1.0);
+        surface.text(
+            "\u{2588}",
+            "Segoe UI",
+            16.0,
+            false,
+            windows_sys::Win32::Graphics::GdiPlus::RectF {
+                X: x - 16.0,
+                Y: y - 16.0,
+                Width: 32.0,
+                Height: 32.0,
+            },
+            0xffffffff,
+            true,
+        );
+        surface.reset_clip();
+        let probe = surface.take_text_audit().pop().unwrap();
+        assert!(probe.ink_pixels > 0, "empty sample at ({x}, {y})");
+        probe.black
     }
 
     pub(super) fn take_posted(window: HWND, message: u32) -> MSG {
@@ -1308,22 +1340,49 @@ mod tests {
 
     #[test]
     fn return_card_delivers_clicks_without_activation() {
-        let _serial = WINDOW_CLASS_TEST.lock().unwrap();
-        let class = WindowClass::register().unwrap();
-        let owner = class.window(w!("LullNudge"), null_mut(), true, 0).unwrap();
-        let prompt = class
-            .window(w!("LullNudge — 归来确认"), owner.0, true, WS_EX_NOACTIVATE)
-            .unwrap();
-        let required = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        unsafe {
-            assert_eq!(GetWindow(prompt.0, GW_OWNER), owner.0);
-            let style = GetWindowLongW(prompt.0, GWL_EXSTYLE) as u32;
-            assert_eq!(style & (required | WS_EX_TRANSPARENT), required);
+        with_test_app(|app| {
+            let required = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            unsafe {
+                assert_eq!(GetWindow(app.prompt, GW_OWNER), app.monitor);
+                let style = GetWindowLongW(app.prompt, GWL_EXSTYLE) as u32;
+                assert_eq!(style & (required | WS_EX_TRANSPARENT), required);
+                assert_eq!(
+                    SendMessageW(app.prompt, WM_MOUSEACTIVATE, app.monitor as usize, 0),
+                    MA_NOACTIVATE as isize
+                );
+            }
+
+            let tick = now();
+            let mut signal = PresenceSignal {
+                now_ticks: tick,
+                idle_secs: app.config.presence.cycle_reset_secs(),
+                ..Default::default()
+            };
+            app.presence.update(signal);
+            signal.idle_secs = 0;
             assert_eq!(
-                SendMessageW(prompt.0, WM_MOUSEACTIVATE, owner.0 as usize, 0),
-                MA_NOACTIVATE as isize
+                app.presence.update(signal),
+                Some(PresenceEvent::ReturnPromptOpened)
             );
-        }
+            app.session.cycle = 2;
+            app.show_prompt(tick);
+
+            // Client coordinates inside the left button at the test app's 1x scale.
+            let mut click = MSG {
+                hwnd: app.prompt,
+                message: WM_LBUTTONDOWN,
+                lParam: (106 << 16) | 85,
+                ..Default::default()
+            };
+            app.event(&click).unwrap();
+            assert_eq!(app.prompt_pressed, Some(PromptButton::Left));
+            assert!(app.presence.pending_return(now()).is_some());
+            click.message = WM_LBUTTONUP;
+            app.event(&click).unwrap();
+            assert!(!app.prompt_shown);
+            assert!(app.presence.pending_return(now()).is_none());
+            assert_eq!(app.session.cycle, 0);
+        });
     }
 
     #[test]

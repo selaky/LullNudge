@@ -1,6 +1,6 @@
 use super::{App, CANCEL_DRAG, crossed_work_milestones, gdi::Surface, now};
 use crate::{
-    anim::Palette,
+    anim::{Palette, ease_out_cubic},
     presence::{ReturnPromptSnapshot, ReturnResolution},
 };
 use std::ptr::null_mut;
@@ -78,11 +78,6 @@ fn button_at(x: f32, y: f32) -> Option<PromptButton> {
         let rect = button.bounds();
         (rect.X..rect.X + rect.Width).contains(&x) && (rect.Y..rect.Y + rect.Height).contains(&y)
     })
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 fn new_surface(scale: f32) -> Surface {
@@ -443,7 +438,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::gdi::GdiPlus;
+    use crate::native::{gdi::GdiPlus, tests::pixel_contrast};
 
     #[test]
     fn idle_headline_uses_minutes_then_hours_and_minutes() {
@@ -467,7 +462,10 @@ mod tests {
         assert_eq!(button_at(stayed.X - 0.1, left.Y + 10.0), None);
         assert_eq!(button_at(stayed.X, stayed.Y), Some(PromptButton::Stayed));
         assert_eq!(
-            button_at(stayed.X + stayed.Width - 0.1, stayed.Y + stayed.Height - 0.1),
+            button_at(
+                stayed.X + stayed.Width - 0.1,
+                stayed.Y + stayed.Height - 0.1
+            ),
             Some(PromptButton::Stayed)
         );
         assert_eq!(button_at(stayed.X + stayed.Width, stayed.Y + 10.0), None);
@@ -524,15 +522,31 @@ mod tests {
                 remaining_timeout_secs: 30,
                 progress: 1.0,
             };
-            paint_card(&surface, snapshot, None, None);
             for button in BUTTONS {
-                snapshot.progress = 0.5;
+                let rect = button.bounds();
+                let sample = || pixel_contrast(&surface, rect.X + 9.0, rect.Y + BUTTON_H * 0.5);
+                paint_card(&surface, snapshot, None, None);
+                let idle = sample();
                 paint_card(&surface, snapshot, Some(button), None);
-                snapshot.progress = 0.0001;
+                let hover = sample();
                 paint_card(&surface, snapshot, Some(button), Some(button));
+                let pressed = sample();
+                assert!(
+                    idle > hover && hover > pressed,
+                    "{button:?} @{scale}: {idle}, {hover}, {pressed}"
+                );
             }
-            snapshot.progress = 0.0;
-            paint_card(&surface, snapshot, None, None);
+            let mut bar = |progress| {
+                snapshot.progress = progress;
+                paint_card(&surface, snapshot, None, None);
+                [0.25, 0.75].map(|x| pixel_contrast(&surface, PAD + WIDTH * x, PAD + HEIGHT - 2.0))
+            };
+            let full = bar(1.0);
+            let half = bar(0.5);
+            let low = bar(0.0001);
+            assert!(full[0] < low[0] && full[1] < low[1], "countdown @{scale}");
+            assert_eq!(half, [full[0], low[1]]);
+            assert_eq!(bar(0.0), low);
         }
     }
 }

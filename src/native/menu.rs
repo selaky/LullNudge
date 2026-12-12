@@ -568,7 +568,11 @@ impl App {
             }
             MenuAction::Update => match self.updater.state() {
                 UpdateState::Available(_) | UpdateState::UpdateFailed(_, _) => {
+                    self.settings_state.update_error = None;
                     self.updater.install();
+                    if self.settings_state.shown {
+                        self.draw_settings(now());
+                    }
                     self.draw_menu();
                 }
                 _ => (),

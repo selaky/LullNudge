@@ -27,7 +27,6 @@ use windows_sys::Win32::{
 
 const WIN_W: f32 = 636.0;
 const WIN_H: f32 = 482.0;
-const WIN_H_MIN: f32 = 320.0;
 const PAD: f32 = 14.0;
 const RADIUS: f32 = 14.0;
 const SIDEBAR_W: f32 = 150.0;
@@ -42,6 +41,9 @@ const ROW_H: f32 = 44.0;
 const NAV_ITEM_H: f32 = 34.0;
 const NAV_GAP: f32 = 4.0;
 const NAV_TOP: f32 = PAD + HEADER_H + 8.0;
+// Keep the last sidebar tab and its bottom inset inside the shell.
+const WIN_H_MIN: f32 =
+    NAV_TOP - PAD + (SettingsTab::ALL.len() - 1) as f32 * (NAV_ITEM_H + NAV_GAP) + NAV_ITEM_H + 8.0;
 
 const HOLD_INITIAL_TICKS: u64 = 3_800_000;
 const HOLD_REPEAT_TICKS: u64 = 950_000;
@@ -140,6 +142,8 @@ enum StepperId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Close,
+    ScrollbarThumb,
+    ScrollbarTrack,
     Tab(SettingsTab),
     Preset(FocusPreset),
     Stepper(StepperId, i32),
@@ -165,14 +169,26 @@ enum Target {
     ResetDefaults,
 }
 
-#[derive(Clone, Copy)]
-struct WindowDrag {
-    start_cursor: POINT,
-    start_origin: POINT,
+#[derive(Clone, Copy, Default)]
+enum Interaction {
+    #[default]
+    None,
+    Pressed(Target),
+    WindowDrag {
+        start_cursor: POINT,
+        start_origin: POINT,
+    },
+    SliderDrag {
+        draft_volume: u8,
+    },
+    StepperHold(HoldRepeat),
+    ScrollbarDrag {
+        grab_offset: f32,
+    },
 }
 
 #[derive(Clone, Copy)]
-struct StepperHold {
+struct HoldRepeat {
     id: StepperId,
     dir: i32,
     next_tick: u64,
@@ -191,10 +207,7 @@ pub(super) struct SettingsState {
     scroll_target: f32,
     page: PageLayout,
     hovered: Option<Target>,
-    pressed: Option<Target>,
-    window_drag: Option<WindowDrag>,
-    draft_volume: Option<u8>,
-    hold: Option<StepperHold>,
+    interaction: Interaction,
     wheel_accum: i32,
     wheel_target: Option<Target>,
     page_wheel: Option<(i32, i32, u64)>,
@@ -229,10 +242,7 @@ impl Default for SettingsState {
             scroll_target: 0.0,
             page: PageLayout::default(),
             hovered: None,
-            pressed: None,
-            window_drag: None,
-            draft_volume: None,
-            hold: None,
+            interaction: Interaction::None,
             wheel_accum: 0,
             wheel_target: None,
             page_wheel: None,
@@ -264,8 +274,10 @@ impl SettingsState {
             return false;
         }
         if self.open_alpha < 0.999
-            || self.hold.is_some()
-            || self.draft_volume.is_some()
+            || matches!(
+                self.interaction,
+                Interaction::StepperHold(_) | Interaction::SliderDrag { .. }
+            )
             || self
                 .reset_confirm_until
                 .is_some_and(|until| tick_now < until)
@@ -361,7 +373,8 @@ impl SettingsState {
     }
 
     fn max_scroll(&self) -> f32 {
-        (self.page.height - self.viewport_h()).max(0.0)
+        let overflow = self.page.height - self.viewport_h();
+        if overflow > 0.5 { overflow } else { 0.0 }
     }
 
     fn clamp_scroll(&mut self) {
@@ -471,7 +484,7 @@ fn edge_label(edge: Edge) -> &'static str {
 
 fn fitted_win_height(work_height_px: i32, scale: f32) -> f32 {
     let logical_work = (work_height_px.max(1) as f32) / scale.max(0.5);
-    WIN_H.min((logical_work - PAD * 2.0).max(WIN_H_MIN))
+    (logical_work - PAD * 2.0).clamp(WIN_H_MIN, WIN_H)
 }
 
 fn new_surface(scale: f32, win_h: f32) -> Surface {
@@ -635,15 +648,16 @@ impl App {
     }
 
     pub(super) fn cancel_settings_interaction(&mut self) {
-        let had_drag = self.settings_state.window_drag.is_some();
-        let captured = self.settings_state.capturing();
-        let draft = self.settings_state.draft_volume;
-        self.settings_state.clear_press();
-        self.sync_settings_capture(captured);
+        if !self.settings_state.capturing() {
+            return;
+        }
+        let draft = self.settings_state.draft_volume();
+        let action = self.settings_state.cancel_press();
+        self.sync_settings_capture(true);
         self.sync_settings_preview(draft);
-        if had_drag {
+        if action == SettingsAction::Layout {
             self.layout_settings();
-        } else if draft.is_some() && self.settings_state.shown {
+        } else if self.settings_state.shown {
             self.draw_settings(now());
         }
     }
@@ -707,7 +721,7 @@ impl App {
             needs_redraw = true;
         }
 
-        if self.settings_state.hold.is_some() {
+        if matches!(self.settings_state.interaction, Interaction::StepperHold(_)) {
             let mut point = POINT::default();
             if unsafe { GetCursorPos(&mut point) } == 0 {
                 self.cancel_settings_interaction();
@@ -756,7 +770,37 @@ struct SettingsPaintCtx<'a> {
     tick_now: u64,
 }
 
+struct ScrollbarGeometry {
+    track: RectF,
+    thumb: RectF,
+}
+
+impl ScrollbarGeometry {
+    fn scroll_fraction(&self, y: f32, grab_offset: f32) -> f32 {
+        ((y - self.track.Y - grab_offset) / (self.track.Height - self.thumb.Height)).clamp(0.0, 1.0)
+    }
+}
+
 impl SettingsState {
+    fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        let max = self.max_scroll();
+        if max == 0.0 {
+            return None;
+        }
+        let viewport = self.viewport_h();
+        // Keep a generous hit area around the narrow glass thumb in the empty gutter.
+        let track = rect(
+            CONTENT_X + CONTENT_W - 11.0,
+            CONTENT_Y + 8.0,
+            11.0,
+            viewport - 16.0,
+        );
+        let height = (track.Height * viewport / self.page.height).max(28.0);
+        let top = track.Y + (track.Height - height) * (self.scroll_y / max).clamp(0.0, 1.0);
+        let thumb = rect(track.X + (track.Width - 3.0) * 0.5, top, 3.0, height);
+        Some(ScrollbarGeometry { track, thumb })
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<Target> {
         if ui::rect_contains(close_button_rect(), x, y) {
             return Some(Target::Close);
@@ -773,6 +817,17 @@ impl SettingsState {
             y,
         ) {
             return None;
+        }
+        if let Some(bar) = self.scrollbar_geometry()
+            && ui::rect_contains(bar.track, x, y)
+        {
+            return Some(
+                if (bar.thumb.Y..bar.thumb.Y + bar.thumb.Height).contains(&y) {
+                    Target::ScrollbarThumb
+                } else {
+                    Target::ScrollbarTrack
+                },
+            );
         }
         self.page
             .items
@@ -936,7 +991,7 @@ fn paint_settings_surface(surface: &Surface, ctx: &SettingsPaintCtx<'_>) {
     );
     let close_rect = close_button_rect();
     let close_hover = ctx.settings_state.hovered == Some(Target::Close);
-    let close_press = ctx.settings_state.pressed == Some(Target::Close);
+    let close_press = ctx.settings_state.pressed() == Some(Target::Close);
     if close_hover || close_press {
         surface.fill_rounded_rect(
             close_rect.X,
@@ -975,21 +1030,19 @@ fn paint_settings_surface(surface: &Surface, ctx: &SettingsPaintCtx<'_>) {
     surface.restore_graphics(saved);
 
     // Subtle scrollbar when content overflows
-    let max_scroll = ctx.settings_state.max_scroll();
-    if max_scroll > 1.0 {
-        let track_h = (viewport_h - 16.0).max(24.0);
-        let thumb_h =
-            (track_h * (viewport_h / ctx.settings_state.page.height)).clamp(28.0, track_h);
-        let ratio = (ctx.settings_state.scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = CONTENT_Y + 8.0 + (track_h - thumb_h) * ratio;
-        surface.fill_rounded_rect(
-            CONTENT_X + CONTENT_W - 7.0,
-            thumb_y,
-            3.0,
-            thumb_h,
-            1.5,
-            0x36ffffff,
-        );
+    if let Some(bar) = ctx.settings_state.scrollbar_geometry() {
+        let thumb = bar.thumb;
+        let color = if matches!(
+            ctx.settings_state.interaction,
+            Interaction::ScrollbarDrag { .. }
+        ) {
+            0x80ffffff
+        } else if ctx.settings_state.hovered == Some(Target::ScrollbarThumb) {
+            0x58ffffff
+        } else {
+            0x36ffffff
+        };
+        surface.fill_rounded_rect(thumb.X, thumb.Y, thumb.Width, thumb.Height, 1.5, color);
     }
     surface.reset_clip();
 
@@ -1765,7 +1818,7 @@ impl SettingsPaintCtx<'_> {
         let state = self.settings_state;
         let accent = state.tab.accent();
         let hovered = |t| state.hovered == Some(t);
-        let pressed = |t| state.pressed == Some(t);
+        let pressed = |t| state.pressed() == Some(t);
         for item in &state.page.items {
             match *item {
                 PageItem::Timeline(card) => {
@@ -1904,7 +1957,7 @@ impl SettingsPaintCtx<'_> {
                     rect,
                     f32::from(volume) / 100.0,
                     hovered(Target::VolumeSlider),
-                    state.draft_volume.is_some(),
+                    state.draft_volume().is_some(),
                     !enabled,
                     accent,
                 ),
@@ -2304,7 +2357,11 @@ impl App {
                     self.settings_state.reset_confirm_until = Some(tick_now + RESET_CONFIRM_TICKS);
                 }
             }
-            Target::Stepper(_, _) | Target::StepperBody(_) | Target::VolumeSlider => (),
+            Target::Stepper(_, _)
+            | Target::StepperBody(_)
+            | Target::VolumeSlider
+            | Target::ScrollbarThumb
+            | Target::ScrollbarTrack => (),
         }
     }
 
@@ -2314,7 +2371,7 @@ impl App {
         }
         let tick_now = now();
         let captured = self.settings_state.capturing();
-        let draft = self.settings_state.draft_volume;
+        let draft = self.settings_state.draft_volume();
         let action = self.settings_state.dispatch(message, self.config, tick_now);
         self.sync_settings_capture(captured);
 
@@ -2393,7 +2450,7 @@ impl App {
 
     fn sync_settings_preview(&self, previous: Option<u8>) {
         let state = &self.settings_state;
-        if previous != state.draft_volume {
+        if previous != state.draft_volume() {
             self.sound
                 .set_config(self.config.cues.sound_enabled, state.volume(self.config));
         }
@@ -2414,7 +2471,22 @@ enum SettingsAction {
 
 impl SettingsState {
     fn capturing(&self) -> bool {
-        self.pressed.is_some() || self.window_drag.is_some()
+        !matches!(self.interaction, Interaction::None)
+    }
+
+    fn pressed(&self) -> Option<Target> {
+        match self.interaction {
+            Interaction::Pressed(target) => Some(target),
+            Interaction::StepperHold(hold) => Some(Target::Stepper(hold.id, hold.dir)),
+            _ => None,
+        }
+    }
+
+    fn draft_volume(&self) -> Option<u8> {
+        match self.interaction {
+            Interaction::SliderDrag { draft_volume } => Some(draft_volume),
+            _ => None,
+        }
     }
 
     fn clickable(&self) -> bool {
@@ -2422,15 +2494,20 @@ impl SettingsState {
             .is_some_and(|t| !matches!(t, Target::StepperBody(_)))
     }
 
-    fn clear_press(&mut self) {
-        self.hold = None;
-        self.pressed = None;
-        self.window_drag = None;
-        self.draft_volume = None;
+    fn clear_press(&mut self) -> Interaction {
+        std::mem::take(&mut self.interaction)
+    }
+
+    fn cancel_press(&mut self) -> SettingsAction {
+        self.hovered = None;
+        match self.clear_press() {
+            Interaction::WindowDrag { .. } => SettingsAction::Layout,
+            _ => SettingsAction::Redraw,
+        }
     }
 
     fn volume(&self, config: AppConfig) -> u8 {
-        self.draft_volume.unwrap_or(config.cues.sound_volume)
+        self.draft_volume().unwrap_or(config.cues.sound_volume)
     }
 
     fn drag_slider(&mut self, x: f32) {
@@ -2439,7 +2516,16 @@ impl SettingsState {
             _ => None,
         }) {
             let (start, width) = ui::slider_track(rect);
-            self.draft_volume = Some((((x - start) / width).clamp(0.0, 1.0) * 100.0).round() as u8);
+            self.interaction = Interaction::SliderDrag {
+                draft_volume: (((x - start) / width).clamp(0.0, 1.0) * 100.0).round() as u8,
+            };
+        }
+    }
+
+    fn drag_scrollbar(&mut self, y: f32, grab_offset: f32) {
+        if let Some(bar) = self.scrollbar_geometry() {
+            self.scroll_y = bar.scroll_fraction(y, grab_offset) * self.max_scroll();
+            self.scroll_target = self.scroll_y;
         }
     }
 
@@ -2459,7 +2545,7 @@ impl SettingsState {
     }
 
     fn repeat(&mut self, config: AppConfig, tick_now: u64, point: POINT) -> SettingsAction {
-        let Some(hold) = self.hold else {
+        let Interaction::StepperHold(hold) = self.interaction else {
             return SettingsAction::Ignore;
         };
         let (x, y) = self.screen_to_logical(point.x, point.y);
@@ -2471,7 +2557,7 @@ impl SettingsState {
         if tick_now < hold.next_tick {
             return SettingsAction::Ignore;
         }
-        self.hold = Some(StepperHold {
+        self.interaction = Interaction::StepperHold(HoldRepeat {
             next_tick: tick_now + HOLD_REPEAT_TICKS,
             ..hold
         });
@@ -2493,7 +2579,12 @@ impl SettingsState {
         sy: i32,
         delta: i32,
     ) -> SettingsAction {
-        if delta == 0 || self.draft_volume.is_some() {
+        if delta == 0
+            || matches!(
+                self.interaction,
+                Interaction::SliderDrag { .. } | Interaction::ScrollbarDrag { .. }
+            )
+        {
             return SettingsAction::Ignore;
         }
         let (x, y) = self.screen_to_logical(sx, sy);
@@ -2510,7 +2601,7 @@ impl SettingsState {
             _ => {
                 self.reset_wheel();
                 let max = self.max_scroll();
-                if max <= 0.5 {
+                if max == 0.0 {
                     return SettingsAction::Ignore;
                 }
                 self.page_wheel = Some((sx, sy, tick_now + SCROLL_LOCK_TICKS));
@@ -2561,24 +2652,38 @@ impl SettingsState {
             return Activate(Target::Close);
         }
         match message.message {
-            LAYOUT if self.window_drag.is_none() => Layout,
-            WM_LBUTTONDOWN => {
+            LAYOUT if !matches!(self.interaction, Interaction::WindowDrag { .. }) => Layout,
+            WM_LBUTTONDOWN if !self.capturing() => {
                 let Some(target) = self.hit_at(x, y) else {
                     if self.can_drag_window(x, y) {
-                        self.window_drag = Some(WindowDrag {
+                        self.interaction = Interaction::WindowDrag {
                             start_cursor: message.pt,
                             start_origin: self.position.unwrap_or_default(),
-                        });
+                        };
                     }
                     return Ignore;
                 };
-                if matches!(target, Target::StepperBody(_)) {
-                    return Ignore;
-                }
-                self.pressed = Some(target);
                 match target {
+                    Target::StepperBody(_) => Ignore,
+                    Target::ScrollbarThumb | Target::ScrollbarTrack => {
+                        let Some(bar) = self.scrollbar_geometry() else {
+                            return Ignore;
+                        };
+                        self.reset_wheel();
+                        if target == Target::ScrollbarThumb {
+                            // Grab the displayed thumb, even mid-wheel animation.
+                            self.scroll_target = self.scroll_y;
+                            self.interaction = Interaction::ScrollbarDrag {
+                                grab_offset: y - bar.thumb.Y,
+                            };
+                        } else {
+                            self.drag_scrollbar(y, bar.thumb.Height * 0.5);
+                        }
+                        self.hovered = Some(Target::ScrollbarThumb);
+                        Redraw
+                    }
                     Target::Stepper(id, dir) => {
-                        self.hold = Some(StepperHold {
+                        self.interaction = Interaction::StepperHold(HoldRepeat {
                             id,
                             dir,
                             next_tick: tick_now + HOLD_INITIAL_TICKS,
@@ -2590,7 +2695,10 @@ impl SettingsState {
                         self.drag_slider(x);
                         Redraw
                     }
-                    _ => Redraw,
+                    _ => {
+                        self.interaction = Interaction::Pressed(target);
+                        Redraw
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -2602,24 +2710,34 @@ impl SettingsState {
                     self.page_wheel = None;
                 }
                 if message.wParam & MK_LBUTTON as usize == 0 && self.capturing() {
-                    let dragging = self.window_drag.is_some();
-                    self.clear_press();
-                    return if dragging { Layout } else { Redraw };
+                    return self.cancel_press();
                 }
-                if let Some(drag) = self.window_drag {
-                    self.position = Some(POINT {
-                        x: drag.start_origin.x + message.pt.x - drag.start_cursor.x,
-                        y: drag.start_origin.y + message.pt.y - drag.start_cursor.y,
-                    });
-                    return MoveWindow;
-                }
-                if self.draft_volume.is_some() {
-                    self.drag_slider(x);
-                    return Redraw;
+                match self.interaction {
+                    Interaction::WindowDrag {
+                        start_cursor,
+                        start_origin,
+                    } => {
+                        self.position = Some(POINT {
+                            x: start_origin.x + message.pt.x - start_cursor.x,
+                            y: start_origin.y + message.pt.y - start_cursor.y,
+                        });
+                        return MoveWindow;
+                    }
+                    Interaction::SliderDrag { .. } => {
+                        self.drag_slider(x);
+                        return Redraw;
+                    }
+                    Interaction::ScrollbarDrag { grab_offset } => {
+                        self.drag_scrollbar(y, grab_offset);
+                        return Redraw;
+                    }
+                    _ => {}
                 }
                 let previous = self.hovered;
                 self.hovered = self.hit_at(x, y);
-                if self.hold.is_some() && self.hovered != self.pressed {
+                if matches!(self.interaction, Interaction::StepperHold(_))
+                    && self.hovered != self.pressed()
+                {
                     self.clear_press();
                     return Redraw;
                 }
@@ -2630,25 +2748,25 @@ impl SettingsState {
                 }
             }
             WM_LBUTTONUP => {
-                let dragging = self.window_drag.is_some();
-                let pressed = self.pressed;
-                let volume = self.draft_volume;
-                let held = self.hold.is_some();
-                self.clear_press();
-                if dragging {
-                    return Layout;
+                let interaction = self.clear_press();
+                if let Interaction::ScrollbarDrag { grab_offset } = interaction {
+                    self.drag_scrollbar(y, grab_offset);
                 }
                 self.hovered = self.hit_at(x, y);
-                if let Some(volume) = volume {
-                    if volume != config.cues.sound_volume {
+                match interaction {
+                    Interaction::WindowDrag { .. } => Layout,
+                    Interaction::SliderDrag { draft_volume }
+                        if draft_volume != config.cues.sound_volume =>
+                    {
                         let mut next = config;
-                        next.cues.sound_volume = volume;
-                        return Save(next);
+                        next.cues.sound_volume = draft_volume;
+                        Save(next)
                     }
-                } else if !held && let Some(target) = pressed.filter(|&p| self.hovered == Some(p)) {
-                    return Activate(target);
+                    Interaction::Pressed(target) if self.hovered == Some(target) => {
+                        Activate(target)
+                    }
+                    _ => Redraw,
                 }
-                Redraw
             }
             WM_MOUSEWHEEL => self.wheel(
                 config,
@@ -2665,10 +2783,23 @@ impl SettingsState {
                     Ignore
                 }
             }
-            BLUR | CANCEL_DRAG if self.capturing() => {
-                let dragging = self.window_drag.is_some();
-                self.clear_press();
-                if dragging { Layout } else { Redraw }
+            BLUR | CANCEL_DRAG if self.capturing() => self.cancel_press(),
+            WM_KEYDOWN if matches!(key, VK_PRIOR | VK_NEXT | VK_HOME | VK_END) => {
+                let max = self.max_scroll();
+                if self.capturing() || max == 0.0 {
+                    return Ignore;
+                }
+                // Leave one row of context visible across page turns.
+                let step = self.viewport_h() - ROW_H;
+                self.scroll_target = match key {
+                    VK_PRIOR => (self.scroll_target - step).max(0.0),
+                    VK_NEXT => (self.scroll_target + step).min(max),
+                    VK_HOME => 0.0,
+                    _ => max,
+                };
+                self.reset_wheel();
+                self.hovered = None;
+                Redraw
             }
             WM_KEYDOWN => {
                 let idx = self.tab.index();
@@ -2748,6 +2879,141 @@ mod tests {
         }
     }
 
+    fn key_down(key: u16) -> MSG {
+        MSG {
+            message: WM_KEYDOWN,
+            wParam: key as usize,
+            ..Default::default()
+        }
+    }
+
+    fn drag(x: i32, y: i32) -> MSG {
+        MSG {
+            wParam: MK_LBUTTON as usize,
+            ..mouse(WM_MOUSEMOVE, x, y)
+        }
+    }
+
+    #[test]
+    fn thumb_drag_grabs_the_displayed_position_and_tracks_outside_the_gutter() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        state.scale = 2.0;
+        state.win_h = fitted_win_height(648, state.scale);
+        state.dispatch(&wheel(600, 200, -120), cfg, 0);
+        assert!(state.scroll_target > state.scroll_y);
+        assert_eq!(
+            state.dispatch(&mouse(WM_MOUSEMOVE, 1289, 200), cfg, 1),
+            Redraw
+        );
+        assert_eq!(state.hovered, Some(Target::ScrollbarThumb));
+        assert_eq!(
+            state.dispatch(&mouse(WM_LBUTTONDOWN, 1289, 200), cfg, 2),
+            Redraw
+        );
+        assert!(state.capturing());
+        assert_eq!(state.scroll_target, 0.0);
+        assert_eq!(state.dispatch(&drag(1100, 281), cfg, 3), Redraw);
+        // The grabbed point was 30 logical pixels below the top, not the center.
+        let bar = state.scrollbar_geometry().unwrap();
+        assert!((bar.thumb.Y + 30.0 - 140.5).abs() < 0.001);
+        assert_eq!(state.scroll_y, state.scroll_target);
+        assert_eq!(state.dispatch(&wheel(1100, 281, -120), cfg, 4), Ignore);
+        assert_eq!(state.dispatch(&key_down(VK_END), cfg, 5), Ignore);
+        state.dispatch(&drag(1000, -30), cfg, 6);
+        assert_eq!(state.scroll_y, 0.0);
+        // Release at a moved Y coordinate without a prior move at that position.
+        assert_eq!(
+            state.dispatch(&mouse(WM_LBUTTONUP, 1000, 700), cfg, 7),
+            Redraw
+        );
+        assert!(!state.capturing());
+        assert_eq!(state.scroll_y, state.max_scroll());
+        assert_eq!(state.scroll_target, state.max_scroll());
+    }
+
+    #[test]
+    fn scrollbar_track_click_jumps_in_both_directions_without_activating_controls() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        assert_eq!(state.hit_at(644.0, 210.0), None);
+        state.win_h = fitted_win_height(648, 2.0);
+        for y in [210, 71] {
+            assert_eq!(state.hit_at(644.0, y as f32), Some(Target::ScrollbarTrack));
+            assert_eq!(
+                state.dispatch(&mouse(WM_LBUTTONDOWN, 644, y), cfg, 1),
+                Redraw
+            );
+            assert_eq!(state.scroll_target, state.scroll_y);
+            assert_eq!(state.hit_at(644.0, y as f32), Some(Target::ScrollbarThumb));
+            assert_eq!(state.dispatch(&mouse(WM_LBUTTONUP, 644, y), cfg, 2), Redraw);
+            assert!(!state.capturing());
+            if y == 210 {
+                assert!(state.scroll_y > 0.0 && state.scroll_y < state.max_scroll());
+            } else {
+                assert_eq!(state.scroll_y, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_scrollbar_drag_stops_tracking_and_never_activates_a_row() {
+        let cfg = AppConfig::default();
+        for cancel in [BLUR, CANCEL_DRAG, WM_MOUSEMOVE] {
+            let mut state = page(SettingsTab::Focus, cfg);
+            state.win_h = WIN_H_MIN;
+            state.dispatch(&mouse(WM_LBUTTONDOWN, 644, 90), cfg, 0);
+            state.dispatch(&drag(644, 120), cfg, 1);
+            let stopped = state.scroll_y;
+            assert!(stopped > 0.0 && state.capturing());
+            assert_eq!(state.dispatch(&mouse(cancel, 0, 0), cfg, 2), Redraw);
+            assert!(!state.capturing());
+            state.dispatch(&drag(644, 200), cfg, 3);
+            assert_eq!(
+                state.dispatch(&mouse(WM_LBUTTONUP, 597, 160), cfg, 4),
+                Redraw
+            );
+            assert_eq!((state.scroll_y, state.scroll_target), (stopped, stopped));
+        }
+    }
+
+    #[test]
+    fn paging_keys_scroll_only_overflowing_content_and_preserve_tab_navigation() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        for key in [VK_PRIOR, VK_NEXT, VK_HOME, VK_END] {
+            assert_eq!(state.dispatch(&key_down(key), cfg, 0), Ignore);
+        }
+        state.win_h = WIN_H_MIN;
+        let step = state.viewport_h() - ROW_H;
+        let max = state.max_scroll();
+        assert!(max > step);
+        for (key, expected) in [
+            (VK_NEXT, step),
+            (VK_NEXT, max),
+            (VK_PRIOR, max - step),
+            (VK_HOME, 0.0),
+            (VK_END, max),
+        ] {
+            assert_eq!(state.dispatch(&key_down(key), cfg, 1), Redraw);
+            assert_eq!(state.scroll_target, expected);
+            state.snap_animations(cfg, StartupState::Ready(true));
+            assert_eq!(state.scroll_y, expected);
+        }
+        assert_eq!(
+            state.dispatch(&key_down(VK_DOWN), cfg, 2),
+            Activate(Target::Tab(SettingsTab::Cues))
+        );
+        assert_eq!(
+            state.dispatch(&key_down(VK_UP), cfg, 3),
+            Activate(Target::Tab(SettingsTab::General))
+        );
+        assert_eq!(
+            state.dispatch(&key_down(VK_ESCAPE), cfg, 4),
+            Activate(Target::Close)
+        );
+    }
+
     #[test]
     fn disabled_ends_never_hover_capture_or_repeat() {
         for (work, x, other) in [(5, 479, 597), (120, 597, 479)] {
@@ -2762,7 +3028,7 @@ mod tests {
                 state.dispatch(&mouse(WM_LBUTTONDOWN, x, 244), cfg, 2),
                 Ignore
             );
-            assert!(!state.capturing() && state.hold.is_none());
+            assert!(!state.capturing());
             assert_eq!(
                 state.repeat(cfg, HOLD_INITIAL_TICKS + 2, POINT { x, y: 244 }),
                 Ignore
@@ -2771,7 +3037,7 @@ mod tests {
                 state.dispatch(&mouse(WM_LBUTTONDOWN, other, 244), cfg, 3),
                 Save(_)
             ));
-            assert!(state.capturing() && state.hold.is_some());
+            assert!(matches!(state.interaction, Interaction::StepperHold(_)));
         }
         let mut cfg = AppConfig::default();
         cfg.presence.cycle_reset_mins = cfg.presence.idle_pause_mins;
@@ -2809,7 +3075,7 @@ mod tests {
             })
         };
         state.dispatch(&down, cfg, 0);
-        assert_eq!(state.pressed, Some(Target::UpdateCheck));
+        assert_eq!(state.pressed(), Some(Target::UpdateCheck));
         layout(&mut state, cfg, &release(1), 15);
         assert_eq!(state.dispatch(&up, cfg, 1), Redraw);
         state.dispatch(&down, cfg, 2);
@@ -2833,7 +3099,7 @@ mod tests {
     fn wheel_follows_page_during_animation_and_stationary_grace_period() {
         let cfg = AppConfig::default();
         let mut state = page(SettingsTab::Focus, cfg);
-        state.win_h = WIN_H_MIN;
+        state.win_h = 320.0;
         state.scale = 1.5;
         state.position = Some(POINT { x: -1200, y: 50 });
         let notch = wheel(-390, 284, -120); // logical (540, 156)
@@ -2870,7 +3136,7 @@ mod tests {
     fn settled_scroll_unlocks_after_timeout_and_wheel_batches_fine_steps() {
         let cfg = AppConfig::default();
         let mut state = page(SettingsTab::Focus, cfg);
-        state.win_h = WIN_H_MIN;
+        state.win_h = 320.0;
         state.dispatch(&wheel(540, 156, -240), cfg, 0);
         state.scroll_y = 88.0;
         assert_eq!(state.dispatch(&wheel(540, 156, 60), cfg, 4_000_000), Ignore);
@@ -2891,7 +3157,7 @@ mod tests {
     fn hold_rechecks_pointer_after_scroll_or_evening_row_insertion() {
         let cfg = AppConfig::default();
         let mut state = page(SettingsTab::Focus, cfg);
-        state.win_h = WIN_H_MIN;
+        state.win_h = 320.0;
         let point = POINT { x: 597, y: 244 };
         let Save(first) = state.dispatch(&mouse(WM_LBUTTONDOWN, 597, 244), cfg, 0) else {
             panic!()
@@ -2911,7 +3177,7 @@ mod tests {
             state.hovered,
             Some(Target::Stepper(StepperId::BonusMins, 1))
         );
-        assert!(!state.capturing() && state.hold.is_none());
+        assert!(!state.capturing());
 
         let mut bed = page(SettingsTab::Bedtime, cfg);
         let Save(next) = bed.dispatch(&mouse(WM_LBUTTONDOWN, 597, 338), cfg, 0) else {
@@ -2923,7 +3189,7 @@ mod tests {
             bed.repeat(next, HOLD_INITIAL_TICKS, POINT { x: 597, y: 338 }),
             Redraw
         );
-        assert!(!bed.capturing() && bed.hold.is_none());
+        assert!(!bed.capturing());
     }
 
     #[test]
@@ -2933,13 +3199,8 @@ mod tests {
         let mut state = page(SettingsTab::Cues, cfg);
         let down = mouse(WM_LBUTTONDOWN, 491, 300);
         let up = mouse(WM_LBUTTONUP, 525, 300);
-        let escape = MSG {
-            message: WM_KEYDOWN,
-            wParam: VK_ESCAPE as usize,
-            ..Default::default()
-        };
         for cancel in [
-            escape,
+            key_down(VK_ESCAPE),
             mouse(BLUR, 0, 0),
             mouse(CANCEL_DRAG, 0, 0),
             mouse(WM_MOUSEMOVE, 510, 300),
@@ -2957,22 +3218,18 @@ mod tests {
                     Redraw
                 }
             );
-            assert_eq!(state.draft_volume, None);
+            assert_eq!(state.draft_volume(), None);
             assert_eq!(state.volume(cfg), 80);
             assert!(!state.capturing());
             assert_eq!(state.dispatch(&up, cfg, 3), Redraw);
         }
         state.dispatch(&down, cfg, 4);
-        let drag = MSG {
-            wParam: MK_LBUTTON as usize,
-            ..mouse(WM_MOUSEMOVE, 525, 300)
-        };
-        state.dispatch(&drag, cfg, 5);
+        state.dispatch(&drag(525, 300), cfg, 5);
         assert_eq!(state.volume(cfg), 75);
         let mut next = cfg;
         next.cues.sound_volume = 75;
         assert_eq!(state.dispatch(&up, cfg, 6), Save(next));
-        assert!(!state.capturing() && state.draft_volume.is_none());
+        assert!(!state.capturing() && state.draft_volume().is_none());
         next.cues.sound_volume = 65;
         assert_eq!(state.dispatch(&wheel(491, 300, -360), cfg, 7), Save(next));
     }
@@ -3034,11 +3291,22 @@ mod tests {
     }
 
     #[test]
+    fn short_work_area_fits_the_padded_settings_surface_at_double_dpi() {
+        let _gdiplus = GdiPlus::start().unwrap();
+        let win_h = fitted_win_height(648, 2.0);
+        assert_eq!(win_h, 296.0);
+        assert_eq!(new_surface(2.0, win_h).height, 648);
+        let last = SettingsTab::General.nav_rect();
+        assert!(last.Y + last.Height <= PAD + fitted_win_height(1, 2.0));
+    }
+
+    #[test]
     fn settings_window_shell_and_controls_render_across_dpi_scales() {
         let _gdiplus = GdiPlus::start().unwrap();
         for scale in [1.0f32, 1.5, 2.0] {
             let surface = new_surface(scale, WIN_H);
             surface.clear(0);
+            surface.enable_text_audit();
             ui::draw_glass_shell(
                 &surface,
                 PAD,
@@ -3046,6 +3314,15 @@ mod tests {
                 WIN_H,
                 RADIUS,
                 Some(SettingsTab::Focus.glow()),
+            );
+            surface.text(
+                "LullNudge",
+                ui::FONT_NUM,
+                14.5,
+                true,
+                rect(PAD + 18.0, PAD + 10.0, SIDEBAR_W - 24.0, 28.0),
+                0xffffffff,
+                true,
             );
             for tab in SettingsTab::ALL {
                 let r = tab.nav_rect();
@@ -3087,6 +3364,22 @@ mod tests {
                 false,
                 Palette::GOLD.mid,
             );
+            let calls = surface.take_text_audit();
+            assert_eq!(calls.len(), 4, "shell title and three segments at {scale}x");
+            for call in calls {
+                // The audit diffs real DIB pixels. On a transparent background
+                // light ink would have near-1:1 contrast over a white desktop.
+                assert!(
+                    call.ink_pixels > 0 && call.fg_color >> 24 != 0,
+                    "no visible ink for {:?} at {scale}x",
+                    call.text
+                );
+                assert!(
+                    call.white > 3.0,
+                    "transparent backing under {:?} at {scale}x",
+                    call.text
+                );
+            }
         }
     }
 }

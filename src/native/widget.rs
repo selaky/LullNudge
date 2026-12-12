@@ -26,6 +26,21 @@ const HUD_W: f32 = 192.0;
 const HUD_H: f32 = 96.0;
 const HUD_PAD: f32 = 10.0;
 
+impl Drag {
+    fn position_at(&mut self, point: POINT, dpi: u32) -> Option<POINT> {
+        let dx = point.x - self.start.x;
+        let dy = point.y - self.start.y;
+        unsafe {
+            self.moved |= dx.abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
+                || dy.abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi);
+        }
+        self.moved.then_some(POINT {
+            x: self.origin.x + dx,
+            y: self.origin.y + dy,
+        })
+    }
+}
+
 impl App {
     pub(super) fn layout_widget(&mut self, rect: RECT) {
         let scale = self.scale;
@@ -1063,23 +1078,12 @@ impl App {
                 }
             }
             WM_MOUSEMOVE if self.drag.is_some() => {
-                let (moved, origin, dx, dy) = {
-                    let drag = self.drag.as_mut().unwrap();
-                    let dx = message.pt.x - drag.start.x;
-                    let dy = message.pt.y - drag.start.y;
-                    unsafe {
-                        let dpi = GetDpiForWindow(self.monitor);
-                        drag.moved |= dx.abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
-                            || dy.abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi);
-                    }
-                    (drag.moved, drag.origin, dx, dy)
-                };
-                if moved {
+                let drag = self.drag.as_mut().unwrap();
+                if let Some(position) =
+                    drag.position_at(message.pt, unsafe { GetDpiForWindow(self.monitor) })
+                {
                     self.set_aura_visible(false);
-                    self.position = POINT {
-                        x: origin.x + dx,
-                        y: origin.y + dy,
-                    };
+                    self.position = position;
                     self.capsule
                         .present(self.monitor, self.position.x, self.position.y);
                 }
@@ -1114,13 +1118,17 @@ impl App {
             }
             CANCEL_DRAG => self.cancel_drag(),
             WM_LBUTTONUP if self.drag.is_some() => {
-                let drag = self.drag.take().unwrap();
+                let mut drag = self.drag.take().unwrap();
                 unsafe {
                     if GetCapture() == self.monitor {
                         ReleaseCapture();
                     }
                 }
-                if drag.moved {
+                // A fast flick may reach button-up before the first mouse move.
+                if let Some(position) =
+                    drag.position_at(message.pt, unsafe { GetDpiForWindow(self.monitor) })
+                {
+                    self.position = position;
                     self.snap()?;
                 } else {
                     if self.pending_layout {
@@ -1163,5 +1171,147 @@ impl App {
             _ => (),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{PresenceState, tests::with_test_app};
+
+    fn send(app: &mut App, message: u32, pt: POINT) {
+        app.widget_event(&MSG {
+            hwnd: app.monitor,
+            message,
+            pt,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cancel_drag_restores_saved_position_without_saving() {
+        with_test_app(|app| {
+            app.layout();
+            let saved = app.config.dock;
+            let origin = app.position;
+            let dpi = unsafe { GetDpiForWindow(app.monitor) };
+            let moved = POINT {
+                x: origin.x - unsafe { GetSystemMetricsForDpi(SM_CXDRAG, dpi) }.max(100),
+                y: origin.y + unsafe { GetSystemMetricsForDpi(SM_CYDRAG, dpi) }.max(60),
+            };
+            send(app, WM_LBUTTONDOWN, origin);
+            send(app, WM_MOUSEMOVE, moved);
+            assert_eq!((app.position.x, app.position.y), (moved.x, moved.y));
+            // The test app rejects any attempt to persist a config change.
+            send(app, CANCEL_DRAG, moved);
+            assert!(app.drag.is_none());
+            assert_ne!(unsafe { GetCapture() }, app.monitor);
+            assert_eq!(app.config.dock, saved);
+            assert_eq!((app.position.x, app.position.y), (origin.x, origin.y));
+            send(app, WM_LBUTTONUP, moved);
+            assert!(!app.overlay_active());
+        });
+    }
+
+    #[test]
+    fn release_below_drag_threshold_starts_rest() {
+        with_test_app(|app| {
+            let dpi = unsafe { GetDpiForWindow(app.monitor) };
+            let pt = POINT {
+                x: unsafe { GetSystemMetricsForDpi(SM_CXDRAG, dpi) } - 1,
+                y: unsafe { GetSystemMetricsForDpi(SM_CYDRAG, dpi) } - 1,
+            };
+            send(app, WM_LBUTTONDOWN, POINT::default());
+            send(app, WM_LBUTTONUP, pt);
+            assert!(app.rest.is_some());
+            assert!(!app.curtain.active);
+        });
+    }
+
+    #[test]
+    fn drag_stays_a_drag_when_released_back_at_the_start() {
+        with_test_app(|app| {
+            app.save_config = |_| Ok(());
+            app.layout();
+            let start = app.position;
+            let dpi = unsafe { GetDpiForWindow(app.monitor) };
+            let moved = POINT {
+                y: start.y + unsafe { GetSystemMetricsForDpi(SM_CYDRAG, dpi) },
+                ..start
+            };
+            send(app, WM_LBUTTONDOWN, start);
+            send(app, WM_MOUSEMOVE, moved);
+            assert_eq!(app.position.y, moved.y);
+            send(app, WM_LBUTTONUP, start);
+            assert!(app.drag.is_none());
+            assert!(!app.overlay_active());
+        });
+    }
+
+    #[test]
+    fn drag_and_fast_flick_snap_to_the_release_point() {
+        use std::sync::Mutex;
+        static SAVED: Mutex<Option<crate::config::DockConfig>> = Mutex::new(None);
+        for with_move in [false, true] {
+            with_test_app(|app| {
+                *SAVED.lock().unwrap() = None;
+                app.save_config = |cfg| {
+                    *SAVED.lock().unwrap() = Some(cfg.dock);
+                    Ok(())
+                };
+                app.layout();
+                let start = POINT {
+                    x: app.position.x + app.capsule.width / 2,
+                    y: app.position.y + app.capsule.height / 2,
+                };
+                // Pick a distinct vertical target (25% down the work area) so Y displacement is verified.
+                let target_y =
+                    app.work_area.top + (app.work_area.bottom - app.work_area.top) / 4;
+                let end = POINT {
+                    x: app.work_area.left + 1,
+                    y: target_y,
+                };
+                send(app, WM_LBUTTONDOWN, start);
+                if with_move {
+                    send(
+                        app,
+                        WM_MOUSEMOVE,
+                        POINT {
+                            x: start.x - 60,
+                            ..start
+                        },
+                    );
+                }
+                send(app, WM_LBUTTONUP, end);
+                assert!(app.drag.is_none());
+                assert!(!app.overlay_active());
+                assert_eq!(app.dock.edge, Edge::Left);
+                assert!(app.config.dock.offset < 4000, "offset={} should reflect upper quarter release", app.config.dock.offset);
+                assert_eq!(*SAVED.lock().unwrap(), Some(app.dock.to_config()));
+                assert_eq!(app.config.dock, app.dock.to_config());
+            });
+        }
+    }
+
+    #[test]
+    fn stale_away_click_refreshes_presence_before_starting_due_curtain() {
+        with_test_app(|app| {
+            let mut away = app.sample_presence_signal(now());
+            away.fullscreen_busy = false;
+            away.idle_unavailable = false;
+            away.idle_secs += app.config.presence.cycle_reset_secs();
+            app.presence.update(away);
+            assert!(app.presence.is_away());
+
+            let clock = crate::bedtime::LocalClock::now();
+            app.config.bedtime.enabled = true;
+            app.config.bedtime.minutes = clock.hour * 60 + clock.minute;
+            send(app, WM_LBUTTONDOWN, POINT::default());
+            send(app, WM_LBUTTONUP, POINT::default());
+            assert!(app.curtain.active);
+            assert!(app.rest.is_none());
+            assert_eq!(app.presence.state(), PresenceState::Active);
+        });
     }
 }
