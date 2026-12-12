@@ -1,10 +1,11 @@
 #![windows_subsystem = "windows"]
 
-mod anim;
+pub mod anim;
 mod audio;
 mod autostart;
 mod bedtime;
-mod model;
+pub mod config;
+pub mod model;
 mod native;
 mod power;
 mod presence;

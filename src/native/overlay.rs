@@ -12,8 +12,8 @@ use crate::{
     },
     audio::SoundCue,
     bedtime::{
-        BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, HOLD_CONFIRM_SECS, LAST_CALL_SECS,
-        LocalClock, format_overdue_duration, snooze_duration_secs, veil_intensity,
+        BedtimePhase, BedtimeSnapshot, HOLD_CONFIRM_SECS, LAST_CALL_SECS, LocalClock,
+        format_overdue_duration, veil_intensity,
     },
     power,
 };
@@ -80,7 +80,7 @@ struct CurtainContent {
     clock: (u32, u32),
     overdue_minutes: u64,
     score: u64,
-    snooze_count: u32,
+    snooze_mins: u64,
     hover: bool,
     hold_step: u16,
     shutdown_hover: bool,
@@ -93,7 +93,7 @@ impl CurtainContent {
     fn new(
         bedtime: BedtimeSnapshot,
         score: u64,
-        snooze_count: u32,
+        snooze_mins: u64,
         curtain: &CurtainState,
         tick_now: u64,
     ) -> Self {
@@ -112,7 +112,7 @@ impl CurtainContent {
                 _ => 0,
             },
             score,
-            snooze_count,
+            snooze_mins,
             hover: curtain.snooze_hover,
             hold_step: (curtain.snooze_hold_progress.clamp(0.0, 1.0) * HOLD_PROGRESS_STEPS).round()
                 as u16,
@@ -485,7 +485,7 @@ impl App {
     fn veil_target(&self, tick_now: u64) -> f32 {
         veil_target_intensity(
             self.bedtime.phase,
-            self.overlay_active() || self.presence.is_away(),
+            !self.config.bedtime.veil_enabled || self.overlay_active() || self.presence.is_away(),
             self.curtain.in_shutdown_grace(tick_now),
         )
     }
@@ -602,10 +602,13 @@ impl App {
 
     pub(super) fn begin_rest(&mut self) {
         let tick_now = now();
-        let rest = self.session.rest(self.worked());
+        let rest = self
+            .session
+            .rest_with_config(self.worked(), self.config.focus);
         self.hide_prompt();
         self.presence.begin_rest();
         self.hide_menu();
+        self.cancel_settings_interaction();
         self.hovered = false;
         self.anim.clear_hover();
         self.set_hud_visible(false);
@@ -625,7 +628,7 @@ impl App {
 
     fn finish_rest(&mut self, tick_now: u64, natural: bool) {
         let (rest, _) = self.rest.take().unwrap();
-        self.session.finish(&rest);
+        self.session.finish_with_config(&rest, self.config.focus);
         // Keep current rendered overlay surface briefly for a silky fade-out
         self.overlay_fade_out = Some(OverlayFadeOut {
             alpha: self.overlay_alpha.max(0.05),
@@ -660,6 +663,7 @@ impl App {
         }
         self.settle_return_for_bedtime(tick_now);
         self.hide_menu();
+        self.cancel_settings_interaction();
         self.hovered = false;
         self.anim.clear_hover();
         self.set_hud_visible(false);
@@ -736,7 +740,10 @@ impl App {
     }
 
     fn commit_bedtime_snooze(&mut self) {
-        let secs = snooze_duration_secs(self.bedtime_snooze_count);
+        let secs = self
+            .config
+            .bedtime
+            .snooze_duration_secs(self.bedtime_snooze_count);
         self.bedtime_snooze_duration = secs;
         self.bedtime_snooze_until = Some(now() + secs * 10_000_000);
         self.bedtime_snooze_count = self.bedtime_snooze_count.saturating_add(1);
@@ -751,7 +758,10 @@ impl App {
         let content = CurtainContent::new(
             self.bedtime,
             self.session.score,
-            self.bedtime_snooze_count,
+            self.config
+                .bedtime
+                .snooze_duration_secs(self.bedtime_snooze_count)
+                / 60,
             &self.curtain,
             tick_now,
         );
@@ -983,7 +993,7 @@ impl App {
             1.1,
         );
 
-        let next_mins = snooze_duration_secs(content.snooze_count) / 60;
+        let next_mins = content.snooze_mins;
         let btn_label = format!("按住延后 {next_mins} 分钟");
         surface.text(
             &btn_label,
@@ -1137,7 +1147,7 @@ impl App {
     }
 
     pub(super) fn update_bedtime(&mut self, tick_now: u64, allow_auto_trigger: bool) {
-        self.bedtime = self.bedtime_config.evaluate(LocalClock::now());
+        self.bedtime = self.config.bedtime.evaluate(LocalClock::now());
         self.apply_bedtime(tick_now, allow_auto_trigger);
     }
 
@@ -1153,7 +1163,7 @@ impl App {
             self.bedtime_night_id = Some(snap.night_id);
             self.bedtime_snooze_until = None;
             self.bedtime_snooze_count = 0;
-            self.bedtime_snooze_duration = FIRST_SNOOZE_SECS;
+            self.bedtime_snooze_duration = self.config.bedtime.snooze_duration_secs(0);
             self.bedtime_prev_stage = 0;
             self.curtain.shutdown_grace_until = None;
             if self.curtain.active && !snap.phase.is_past() {
@@ -1190,6 +1200,7 @@ impl App {
         if allow_auto_trigger
             && self.overlay_fade_out.is_none()
             && !menu_blocks_bedtime(self.menu_last_activity, tick_now)
+            && !menu_blocks_bedtime(self.settings_state.last_activity, tick_now)
             && self
                 .bedtime_startup_grace_until
                 .is_none_or(|until| tick_now >= until)
@@ -1197,6 +1208,7 @@ impl App {
             self.try_begin_bedtime_curtain(tick_now, true);
         }
         self.sync_open_menu_bedtime();
+        self.sync_settings_bedtime(tick_now);
     }
 
     fn release_overlay_capture(&self) {
@@ -1445,7 +1457,7 @@ mod tests {
             clock: (23, 45),
             overdue_minutes: 15,
             score: 10,
-            snooze_count: 0,
+            snooze_mins: 10,
             hover: false,
             hold_step: 0,
             shutdown_hover: false,
@@ -1503,13 +1515,13 @@ mod tests {
             snooze_hold_progress: 0.25,
             ..CurtainState::default()
         };
-        let content = CurtainContent::new(bedtime, 10, 0, &base_state, 0);
+        let content = CurtainContent::new(bedtime, 10, 10, &base_state, 0);
         assert_eq!(
             content,
             CurtainContent::new(
                 bedtime_at(44, 59),
                 10,
-                0,
+                10,
                 &CurtainState {
                     snooze_hold_progress: 0.2504,
                     ..base_state
@@ -1517,7 +1529,7 @@ mod tests {
                 0,
             )
         );
-        let new_minute = CurtainContent::new(bedtime_at(45, 0), 10, 0, &base_state, 0);
+        let new_minute = CurtainContent::new(bedtime_at(45, 0), 10, 10, &base_state, 0);
         assert_eq!(
             (content.overdue_minutes, new_minute.overdue_minutes),
             (14, 15)
@@ -1525,18 +1537,15 @@ mod tests {
         assert_eq!(new_minute.clock, (23, 45));
         assert_ne!(
             content,
-            CurtainContent::new(bedtime, 20, 0, &base_state, 0)
+            CurtainContent::new(bedtime, 20, 10, &base_state, 0)
         );
-        assert_ne!(
-            content,
-            CurtainContent::new(bedtime, 10, 1, &base_state, 0)
-        );
+        assert_ne!(content, CurtainContent::new(bedtime, 10, 5, &base_state, 0));
         assert_ne!(
             content,
             CurtainContent::new(
                 bedtime,
                 10,
-                0,
+                10,
                 &CurtainState {
                     snooze_hold_progress: 0.251,
                     ..base_state
@@ -1549,7 +1558,7 @@ mod tests {
             CurtainContent::new(
                 bedtime,
                 10,
-                0,
+                10,
                 &CurtainState {
                     shutdown_hover: true,
                     ..base_state
@@ -1562,7 +1571,7 @@ mod tests {
             CurtainContent::new(
                 bedtime,
                 10,
-                0,
+                10,
                 &CurtainState {
                     shutdown_pressed: true,
                     ..base_state
@@ -1575,7 +1584,7 @@ mod tests {
             CurtainContent::new(
                 bedtime,
                 10,
-                0,
+                10,
                 &CurtainState {
                     shutdown_countdown_started: Some(1_000_000),
                     ..base_state
@@ -1809,7 +1818,7 @@ mod tests {
             clock: (23, 15),
             overdue_minutes: 15,
             score: 40,
-            snooze_count: 0,
+            snooze_mins: 10,
             hover: false,
             hold_step: 0,
             shutdown_hover: true,

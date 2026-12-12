@@ -3,27 +3,31 @@ mod geometry;
 mod menu;
 mod overlay;
 mod prompt;
+mod settings;
+mod ui;
 mod widget;
 
 use self::{
     gdi::{GdiPlus, Surface},
     geometry::{Dock, monitor_at},
-    menu::{BackgroundError, BedtimeSegment, MenuAction, MenuModel},
+    menu::{BackgroundError, MenuAction, MenuModel},
     overlay::{CurtainState, Overlay, OverlayFadeOut},
     prompt::PromptButton,
+    settings::SettingsState,
 };
 use crate::{
     anim::{
-        Animator, GOLDEN_FINAL_30_START, GOLDEN_FINALE_START, MILESTONE_GOLDEN_ENTER,
-        MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN, MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
+        Animator, MILESTONE_GOLDEN_ENTER, MILESTONE_GOLDEN_LAST_30S, MILESTONE_GOLDEN_LAST_MIN,
+        MILESTONE_OPTIMAL, MILESTONE_OVERDUE,
     },
     audio::{SoundCue, SoundPlayer, VisualCueLevel, VisualCueMode},
     autostart,
-    bedtime::{BedtimeConfig, BedtimePhase, BedtimeSnapshot, FIRST_SNOOZE_SECS, LocalClock},
-    model::{BONUS, LIMIT, Rest, Session, WORK},
+    bedtime::{BedtimePhase, BedtimeSnapshot, LocalClock},
+    config::{AppConfig, FocusConfig},
+    model::{Rest, Session},
     presence::{
-        self, AwayMode, DisplayPowerGuard, PresenceEvent, PresenceSignal, PresenceState,
-        PresenceTracker, SessionNotificationGuard,
+        self, DisplayPowerGuard, PresenceEvent, PresenceSignal, PresenceState, PresenceTracker,
+        SessionNotificationGuard,
     },
     updater,
 };
@@ -65,31 +69,44 @@ const SESSION_CHANGE: u32 = WM_APP + 7;
 const DISPLAY_POWER: u32 = WM_APP + 8;
 const PRESENCE_SAMPLE_MS: u32 = 500;
 const PRESENCE_SAMPLE_TICKS: u64 = PRESENCE_SAMPLE_MS as u64 * 10_000;
-const WORK_MILESTONES: [(usize, SoundCue, u64); 5] = [
-    (MILESTONE_GOLDEN_ENTER, SoundCue::GoldenEnter, WORK - BONUS),
-    (MILESTONE_OPTIMAL, SoundCue::OptimalRest, WORK),
-    (
-        MILESTONE_GOLDEN_LAST_MIN,
-        SoundCue::GoldenLastMin,
-        GOLDEN_FINALE_START,
-    ),
-    (
-        MILESTONE_GOLDEN_LAST_30S,
-        SoundCue::GoldenLast30s,
-        GOLDEN_FINAL_30_START,
-    ),
-    (MILESTONE_OVERDUE, SoundCue::Overdue, LIMIT),
-];
+
+fn work_milestones(cfg: FocusConfig) -> impl DoubleEndedIterator<Item = (usize, SoundCue, u64)> {
+    [
+        (
+            MILESTONE_GOLDEN_ENTER,
+            SoundCue::GoldenEnter,
+            cfg.golden_start_secs(),
+        ),
+        (MILESTONE_OPTIMAL, SoundCue::OptimalRest, cfg.work_secs()),
+        (
+            MILESTONE_GOLDEN_LAST_MIN,
+            SoundCue::GoldenLastMin,
+            cfg.golden_finale_start_secs(),
+        ),
+        (
+            MILESTONE_GOLDEN_LAST_30S,
+            SoundCue::GoldenLast30s,
+            cfg.golden_final_30_start_secs(),
+        ),
+        (MILESTONE_OVERDUE, SoundCue::Overdue, cfg.limit_secs()),
+    ]
+    .into_iter()
+    .filter(move |&(index, _, threshold)| match index {
+        MILESTONE_OVERDUE => true,
+        // A one-minute bonus puts the last-minute cue exactly at the optimal rest point.
+        MILESTONE_GOLDEN_LAST_MIN => threshold > cfg.work_secs(),
+        _ => cfg.bonus_mins > 0,
+    })
+}
 
 fn crossed_work_milestones(
+    cfg: FocusConfig,
     prior: u64,
     worked: u64,
 ) -> impl DoubleEndedIterator<Item = (usize, SoundCue)> {
-    WORK_MILESTONES
-        .into_iter()
-        .filter_map(move |(index, cue, threshold)| {
-            (prior < threshold && threshold <= worked).then_some((index, cue))
-        })
+    work_milestones(cfg).filter_map(move |(index, cue, threshold)| {
+        (prior < threshold && threshold <= worked).then_some((index, cue))
+    })
 }
 
 struct Drag {
@@ -141,7 +158,7 @@ pub fn report_error(error: &str) {
 }
 
 pub(super) fn show_update_error(error: &str) {
-    let message = format!("{error}\n\n可稍后在右键菜单中点击重试。");
+    let message = format!("{error}\n\n可稍后在设置中重试。");
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -172,6 +189,7 @@ struct App {
     prompt: HWND,
     overlay: HWND,
     menu: HWND,
+    settings: HWND,
     capsule: Surface,
     aura_surface: Surface,
     veil_surface: Option<Surface>,
@@ -191,7 +209,7 @@ struct App {
     scale: f32,
     session: Session,
     rest: Option<(Rest, u64)>,
-    bedtime_config: BedtimeConfig,
+    config: AppConfig,
     bedtime: BedtimeSnapshot,
     bedtime_night_id: Option<i64>,
     bedtime_prev_stage: u8,
@@ -225,16 +243,14 @@ struct App {
     menu_model: MenuModel,
     menu_last_activity: Option<u64>,
     selected: Option<MenuAction>,
+    menu_pressed: Option<MenuAction>,
     menu_keyboard_selection: bool,
-    hover_segment: Option<VisualCueMode>,
-    hover_bedtime_seg: Option<BedtimeSegment>,
-    hover_away_seg: Option<AwayMode>,
+    settings_state: SettingsState,
     autostart: autostart::Worker,
     updater: updater::Worker,
     background_errors: VecDeque<BackgroundError>,
     next_update_check: u64,
     restart_after_exit: Option<PathBuf>,
-    visual_cue_mode: VisualCueMode,
     system_muted: bool,
     last_audio_check: u64,
     anim: Animator,
@@ -242,12 +258,61 @@ struct App {
 }
 
 impl App {
+    fn apply_config(&mut self, mut next: AppConfig) -> Result<(), String> {
+        next.normalize();
+        next.save()?;
+        let previous = self.config;
+        self.config = next;
+        let tick_now = now();
+        if next.cues != previous.cues {
+            self.sound
+                .set_config(next.cues.sound_enabled, next.cues.sound_volume);
+            self.refresh_audio_state(true);
+        }
+        if next.focus != previous.focus {
+            self.session.clamp_cycle(next.focus);
+            self.anim.set_focus_config(next.focus);
+            self.presence.set_focus_config(next.focus);
+        }
+        let presence_changed = next.presence != self.presence.config();
+        if presence_changed {
+            self.presence.set_config(next.presence, tick_now);
+            if self.presence.pending_return(tick_now).is_none() {
+                self.hide_prompt();
+            }
+            self.anim.set_away(self.presence.is_away());
+        }
+        if next.focus != previous.focus || presence_changed {
+            // Start crossing from here, not from the old schedule or rolled-back clock.
+            self.previous_work = self.worked();
+        }
+        if next.bedtime != previous.bedtime {
+            self.update_bedtime(tick_now, false);
+            self.update_veil(tick_now, 0.0);
+        }
+        if next.dock != previous.dock {
+            self.dock = Dock::from_config(next.dock);
+            self.anim.clear_patrol();
+            self.layout();
+        } else {
+            self.render_work_frame(0.0);
+        }
+        self.update_timer_cadence();
+        if self.popup.is_some() {
+            self.draw_menu();
+        }
+        if self.settings_state.shown {
+            self.draw_settings(tick_now);
+        }
+        Ok(())
+    }
+
     fn visual_cue_level(&self) -> VisualCueLevel {
-        self.visual_cue_mode.resolve(self.system_muted)
+        self.config.cues.visual_cue_mode.resolve(self.system_muted)
     }
 
     fn refresh_audio_state(&mut self, force: bool) {
-        if self.visual_cue_mode != VisualCueMode::Auto && !force {
+        if self.config.cues.visual_cue_mode != VisualCueMode::Auto && !force {
             return;
         }
         let current = now();
@@ -291,6 +356,7 @@ impl App {
         self.layout_overlay();
         self.render_work_frame(0.0);
         self.layout_prompt(now());
+        self.layout_settings();
     }
 
     fn worked(&self) -> u64 {
@@ -322,12 +388,13 @@ impl App {
             // Smooth ring + fade-in
             self.overlay_alpha < 1.0
         } else {
-            self.anim.needs_high_fps_with_bedtime(
-                self.worked(),
-                self.hovered,
-                overlay_animating,
-                self.bedtime_visual(tick_now),
-            )
+            self.settings_is_animating(tick_now)
+                || self.anim.needs_high_fps_with_bedtime(
+                    self.worked(),
+                    self.hovered,
+                    overlay_animating,
+                    self.bedtime_visual(tick_now),
+                )
         };
         self.set_timer_rate(high);
     }
@@ -411,7 +478,7 @@ impl App {
 
     fn tick(&mut self, force_presence_sample: bool) -> bool {
         let sample_tick = now();
-        self.bedtime = self.bedtime_config.evaluate(LocalClock::now());
+        self.bedtime = self.config.bedtime.evaluate(LocalClock::now());
         if force_presence_sample
             || sample_tick.saturating_sub(self.last_presence_sample) >= PRESENCE_SAMPLE_TICKS
             || self.presence.state() == PresenceState::PendingReturn
@@ -450,12 +517,19 @@ impl App {
 
         let previous_level = self.visual_cue_level();
         self.refresh_audio_state(false);
-        if self.popup.is_some() && self.visual_cue_level() != previous_level {
+        let level_changed = self.visual_cue_level() != previous_level;
+        if self.popup.is_some() && level_changed {
             self.draw_menu();
+        }
+        self.tick_settings(tick_now, dt);
+        if self.settings_state.shown && level_changed {
+            self.draw_settings(tick_now);
         }
         let worked = self.worked();
         if self.work_milestones_allowed() {
-            for (index, cue) in crossed_work_milestones(self.previous_work, worked) {
+            for (index, cue) in
+                crossed_work_milestones(self.config.focus, self.previous_work, worked)
+            {
                 self.trigger_work_milestone(index, cue);
             }
         }
@@ -484,6 +558,10 @@ impl App {
             self.prompt_event(message);
             return Ok(true);
         }
+        if window == self.settings {
+            self.settings_event(message);
+            return Ok(true);
+        }
         match message.message {
             WM_TIMER if window == self.monitor => return Ok(self.tick(false)),
             SESSION_CHANGE if window == self.monitor => match message.wParam as u32 {
@@ -491,6 +569,7 @@ impl App {
                     self.session_locked = true;
                     self.hide_menu();
                     self.cancel_drag();
+                    self.cancel_settings_interaction();
                     return Ok(self.tick(true));
                 }
                 WTS_SESSION_UNLOCK => {
@@ -652,8 +731,23 @@ impl WindowClass {
         tool: bool,
         interaction_style: u32,
     ) -> Result<Window, String> {
+        self.create_window(title, owner, tool, true, interaction_style)
+    }
+
+    fn settings_window(&self, title: *const u16) -> Result<Window, String> {
+        self.create_window(title, null_mut(), false, false, 0)
+    }
+
+    fn create_window(
+        &self,
+        title: *const u16,
+        owner: HWND,
+        tool: bool,
+        topmost: bool,
+        interaction_style: u32,
+    ) -> Result<Window, String> {
         let style = WS_EX_LAYERED
-            | WS_EX_TOPMOST
+            | if topmost { WS_EX_TOPMOST } else { 0 }
             | interaction_style
             | if tool {
                 WS_EX_TOOLWINDOW
@@ -760,10 +854,14 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             !cfg!(debug_assertions),
             0,
         )?;
+        let settings = class.settings_window(w!("LullNudge — 设置"))?;
+        let config = AppConfig::load();
         let sound = SoundPlayer::spawn();
+        sound.set_config(config.cues.sound_enabled, config.cues.sound_volume);
+        let mut anim = Animator::new();
+        anim.set_focus_config(config.focus);
         let tick = now();
-        let bedtime_config = BedtimeConfig::load();
-        let bedtime = bedtime_config.evaluate(LocalClock::now());
+        let bedtime = config.bedtime.evaluate(LocalClock::now());
         let notify_hwnd = monitor.0 as usize;
         let autostart = autostart::Worker::start(move || {
             PostMessageW(notify_hwnd as HWND, AUTOSTART_COMPLETED, 0, 0);
@@ -785,6 +883,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             prompt: prompt.0,
             overlay: overlay.0,
             menu: menu.0,
+            settings: settings.0,
             capsule: Surface::try_new(14, 160, 1.0)?,
             aura_surface: Surface::try_new(1, 1, 1.0)?,
             veil_surface: None,
@@ -796,7 +895,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             position: POINT::default(),
             work_area: RECT::default(),
             aura_rect: RECT::default(),
-            dock: Dock::load(),
+            dock: Dock::from_config(config.dock),
             drag: None,
             right_down: false,
             pending_layout: false,
@@ -804,12 +903,12 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             scale: 1.0,
             session: Session::default(),
             rest: None,
-            bedtime_config,
+            config,
             bedtime,
             bedtime_night_id: Some(bedtime.night_id),
             bedtime_prev_stage,
             bedtime_snooze_until: None,
-            bedtime_snooze_duration: FIRST_SNOOZE_SECS,
+            bedtime_snooze_duration: config.bedtime.snooze_duration_secs(0),
             bedtime_snooze_count: 0,
             bedtime_startup_grace_until,
             curtain: CurtainState::default(),
@@ -818,7 +917,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             veil_presented_alpha: 0,
             overlay_alpha: 0.0,
             overlay_fade_out: None,
-            presence: PresenceTracker::new(AwayMode::load(), tick),
+            presence: PresenceTracker::new(config.presence, config.focus, tick),
             session_locked: false,
             display_off: false,
             last_presence_sample: tick,
@@ -835,22 +934,20 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             prompt_hovered: None,
             prompt_pressed: None,
             high_fps: false,
-            menu_model: MenuModel::new(bedtime_config, bedtime),
+            menu_model: MenuModel::new(config.bedtime, bedtime, updater.state()),
             menu_last_activity: None,
             selected: None,
+            menu_pressed: None,
             menu_keyboard_selection: false,
-            hover_segment: None,
-            hover_bedtime_seg: None,
-            hover_away_seg: None,
+            settings_state: SettingsState::default(),
             autostart,
             updater,
             background_errors: VecDeque::new(),
             next_update_check: tick + updater::STARTUP_CHECK_DELAY_TICKS,
             restart_after_exit: None,
-            visual_cue_mode: VisualCueMode::load(),
             system_muted: crate::audio::is_system_muted(),
             last_audio_check: tick,
-            anim: Animator::new(),
+            anim,
             sound,
         };
         app.update_presence(now());
@@ -998,18 +1095,43 @@ mod tests {
     }
 
     #[test]
+    fn milestones_skip_disabled_or_coincident_golden_cues() {
+        let mut cfg = FocusConfig {
+            work_mins: 10,
+            bonus_mins: 0,
+            ..Default::default()
+        };
+        let cues = |cfg, from, to| {
+            crossed_work_milestones(cfg, from, to)
+                .map(|(_, cue)| cue)
+                .collect::<Vec<_>>()
+        };
+        assert!(cues(cfg, 0, 599).is_empty());
+        assert_eq!(cues(cfg, 0, 999), [SoundCue::Overdue]);
+        cfg.bonus_mins = 1;
+        assert_eq!(
+            cues(cfg, 539, 660),
+            [
+                SoundCue::GoldenEnter,
+                SoundCue::OptimalRest,
+                SoundCue::GoldenLast30s,
+                SoundCue::Overdue
+            ]
+        );
+        assert!(cues(cfg, 660, 661).is_empty());
+    }
+
+    #[test]
     fn stayed_selects_only_the_highest_crossed_work_milestone() {
+        use crate::model::{BONUS, LIMIT, WORK};
         let highest = |prior, worked| {
-            crossed_work_milestones(prior, worked)
+            crossed_work_milestones(FocusConfig::default(), prior, worked)
                 .next_back()
                 .map(|(index, _)| index)
         };
         assert_eq!(highest(0, WORK - BONUS - 1), None);
         assert_eq!(highest(0, WORK), Some(MILESTONE_OPTIMAL));
-        assert_eq!(
-            highest(WORK, GOLDEN_FINAL_30_START),
-            Some(MILESTONE_GOLDEN_LAST_30S)
-        );
+        assert_eq!(highest(WORK, LIMIT - 30), Some(MILESTONE_GOLDEN_LAST_30S));
         assert_eq!(highest(0, LIMIT), Some(MILESTONE_OVERDUE));
         assert_eq!(highest(LIMIT, LIMIT + 1), None);
     }

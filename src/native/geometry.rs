@@ -1,22 +1,13 @@
 use super::win;
+use crate::config::DockConfig;
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
 };
 use windows_sys::{
-    Win32::{Foundation::*, Graphics::Gdi::*, System::Registry::*, UI::HiDpi::*},
-    core::{BOOL, w},
+    Win32::{Foundation::*, Graphics::Gdi::*, UI::HiDpi::*},
+    core::BOOL,
 };
-
-struct RegistryKey(HKEY);
-
-impl Drop for RegistryKey {
-    fn drop(&mut self) {
-        unsafe { RegCloseKey(self.0) };
-    }
-}
-
-const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
 
 unsafe extern "system" fn collect_monitor_rect(
     _monitor: HMONITOR,
@@ -89,85 +80,34 @@ pub(super) struct Dock {
 
 impl Default for Dock {
     fn default() -> Self {
-        Self {
-            edge: Edge::Right,
-            anchor: POINT::default(),
-            offset: 5000,
-        }
+        Self::from_config(DockConfig::default())
     }
 }
 
 impl Dock {
-    pub(super) fn load() -> Self {
-        let mut data = [0u32; 4];
-        let mut bytes = size_of_val(&data) as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                w!("Position"),
-                RRF_RT_REG_BINARY,
-                null_mut(),
-                data.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        Self::decode(status, bytes, data)
-    }
-
-    fn decode(status: u32, bytes: u32, data: [u32; 4]) -> Self {
-        if status != ERROR_SUCCESS || bytes as usize != size_of_val(&data) || data[3] > 10000 {
-            return Self::default();
-        }
+    pub(super) fn from_config(config: DockConfig) -> Self {
         Self {
-            edge: match data[0] {
+            edge: match config.edge {
                 0 => Edge::Left,
-                1 => Edge::Right,
                 2 => Edge::Top,
                 3 => Edge::Bottom,
-                _ => return Self::default(),
+                _ => Edge::Right,
             },
             anchor: POINT {
-                x: data[1] as i32,
-                y: data[2] as i32,
+                x: config.anchor_x,
+                y: config.anchor_y,
             },
-            offset: data[3],
+            offset: config.offset.min(10000),
         }
     }
 
-    pub(super) fn save(&self) -> Result<(), String> {
-        let mut key = null_mut();
-        registry_result(unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                0,
-                null(),
-                0,
-                KEY_SET_VALUE,
-                null(),
-                &mut key,
-                null_mut(),
-            )
-        })?;
-        let key = RegistryKey(key);
-        let data = [
-            self.edge as u32,
-            self.anchor.x as u32,
-            self.anchor.y as u32,
-            self.offset,
-        ];
-        let status = unsafe {
-            RegSetValueExW(
-                key.0,
-                w!("Position"),
-                0,
-                REG_BINARY,
-                data.as_ptr().cast(),
-                size_of_val(&data) as u32,
-            )
-        };
-        registry_result(status)
+    pub(super) fn to_config(&self) -> DockConfig {
+        DockConfig {
+            edge: self.edge as u32,
+            anchor_x: self.anchor.x,
+            anchor_y: self.anchor.y,
+            offset: self.offset,
+        }
     }
 
     pub(super) fn rect(&self, work: RECT, scale: f32) -> RECT {
@@ -304,45 +244,30 @@ impl OverlayViewport {
     }
 }
 
-fn registry_result(status: u32) -> Result<(), String> {
-    if status == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(format!(
-            "Windows 设置失败：{}",
-            std::io::Error::from_raw_os_error(status as i32)
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn corrupt_saved_dock_falls_back_to_default() {
-        let valid = [3, (-1600i32) as u32, 120, 10000];
-        let dock = Dock::decode(ERROR_SUCCESS, 16, valid);
+    fn dock_preserves_negative_coordinates_and_repairs_invalid_fields_individually() {
+        let valid = DockConfig {
+            edge: 3,
+            anchor_x: -1600,
+            anchor_y: 120,
+            offset: 10000,
+        };
+        let dock = Dock::from_config(valid);
         assert_eq!(dock.edge, Edge::Bottom);
+        assert_eq!(dock.to_config(), valid);
+        let invalid = DockConfig {
+            edge: 4,
+            offset: 10001,
+            ..valid
+        };
         assert_eq!(
-            (dock.anchor.x, dock.anchor.y, dock.offset),
-            (-1600, 120, 10000)
+            Dock::from_config(invalid).to_config(),
+            DockConfig { edge: 1, ..valid }
         );
-
-        for (status, bytes, data) in [
-            (ERROR_FILE_NOT_FOUND, 16, valid),
-            (ERROR_UNSUPPORTED_TYPE, 16, valid),
-            (ERROR_MORE_DATA, 20, valid),
-            (ERROR_SUCCESS, 12, valid),
-            (ERROR_SUCCESS, 16, [4, 0, 0, 5000]),
-            (ERROR_SUCCESS, 16, [1, 0, 0, 10001]),
-        ] {
-            let dock = Dock::decode(status, bytes, data);
-            assert_eq!(
-                (dock.edge, dock.anchor.x, dock.anchor.y, dock.offset),
-                (Edge::Right, 0, 0, 5000)
-            );
-        }
     }
 
     #[test]

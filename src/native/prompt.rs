@@ -335,8 +335,12 @@ impl App {
                     self.hide_prompt();
                     let worked = self.worked();
                     if self.work_milestones_allowed()
-                        && let Some((index, cue)) =
-                            crossed_work_milestones(snapshot.prior_work_secs, worked).next_back()
+                        && let Some((index, cue)) = crossed_work_milestones(
+                            self.config.focus,
+                            snapshot.prior_work_secs,
+                            worked,
+                        )
+                        .next_back()
                     {
                         self.trigger_work_milestone(index, cue);
                     }
@@ -470,6 +474,41 @@ mod tests {
         assert_eq!(button_at(left.X + 1.0, left.Y - 0.1), None);
         assert_eq!(button_at(left.X + 1.0, left.Y + left.Height), None);
         assert_eq!(button_at(left.X + 1.0, PAD + HEIGHT - 1.0), None);
+    }
+
+    #[test]
+    fn prompt_legibility() {
+        use crate::native::gdi::TextAudit;
+
+        let _gdiplus = GdiPlus::start().unwrap();
+        for scale in [1.0, 1.25] {
+            let surface = new_surface(scale);
+            for (idle_secs, headline) in [
+                (181, "刚刚 3 分钟未操作"),
+                (7260, "刚刚 2 小时 1 分钟未操作"),
+            ] {
+                let snapshot = ReturnPromptSnapshot {
+                    idle_secs,
+                    prior_work_secs: 1425,
+                    returned_at_ticks: 0,
+                    elapsed_since_return_secs: 0,
+                    remaining_timeout_secs: 30,
+                    progress: 1.0,
+                };
+                surface.enable_text_audit();
+                paint_card(&surface, snapshot, None, None);
+                let calls = surface.take_text_audit();
+                let scene = format!("Prompt {headline} @{scale}");
+                assert_eq!(calls.len(), 4, "{scene}");
+                assert_eq!(calls[0].text, headline);
+                assert!(
+                    calls.iter().all(|c| c.fully_onscreen),
+                    "{scene}: clipped text"
+                );
+                let failures = TextAudit::violations(&scene, &calls, &[], &[]);
+                assert!(failures.is_empty(), "{}", failures.join("\n"));
+            }
+        }
     }
 
     #[test]

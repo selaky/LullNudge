@@ -1,17 +1,5 @@
-use std::ptr::{null, null_mut};
-use windows_sys::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, SYSTEMTIME},
-        System::{Registry::*, SystemInformation::GetLocalTime},
-    },
-    core::w,
-};
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
-const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
-const ENABLED_VALUE: *const u16 = w!("BedtimeEnabled");
-const MINUTES_VALUE: *const u16 = w!("BedtimeMinutes");
-// The old value stored a scheduled timestamp, not a civil day.
-const SKIPPED_VALUE: *const u16 = w!("BedtimeSkippedNightDay");
 const DAY_SECS: i64 = 24 * 3600;
 const NIGHT_CUTOFF_SECS: i64 = 5 * 3600;
 
@@ -20,8 +8,6 @@ pub const STEP_MINUTES: i32 = 15;
 pub const WINDDOWN_SECS: i64 = 30 * 60;
 pub const LAST_CALL_SECS: i64 = 5 * 60;
 pub const NIGHT_WINDOW_AFTER_SECS: i64 = 6 * 3600;
-pub const FIRST_SNOOZE_SECS: u64 = 10 * 60;
-pub const REPEAT_SNOOZE_SECS: u64 = 5 * 60;
 pub const HOLD_CONFIRM_SECS: f32 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +89,9 @@ pub struct BedtimeConfig {
     pub enabled: bool,
     pub minutes: u32,
     pub skipped_night: Option<i64>,
+    pub veil_enabled: bool,
+    pub first_snooze_mins: u32,
+    pub repeat_snooze_mins: u32,
 }
 
 impl Default for BedtimeConfig {
@@ -111,6 +100,9 @@ impl Default for BedtimeConfig {
             enabled: true,
             minutes: DEFAULT_BEDTIME_MINUTES,
             skipped_night: None,
+            veil_enabled: true,
+            first_snooze_mins: 10,
+            repeat_snooze_mins: 5,
         }
     }
 }
@@ -170,98 +162,13 @@ impl BedtimeConfig {
         }
     }
 
-    pub fn load() -> Self {
-        let mut cfg = Self::default();
-        if let Some(v) = read_reg_u32(ENABLED_VALUE) {
-            cfg.enabled = v != 0;
-        }
-        if let Some(v) = read_reg_u32(MINUTES_VALUE) {
-            if v < 1440 {
-                cfg.minutes = v;
-            }
-        }
-        cfg.skipped_night = read_reg_u64(SKIPPED_VALUE)
-            .and_then(|v| i64::try_from(v).ok())
-            .filter(|&day| day != 0);
-        cfg
-    }
-
-    pub fn save(self) -> Result<(), String> {
-        let mut key = null_mut();
-        let status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                0,
-                null(),
-                0,
-                KEY_SET_VALUE,
-                null(),
-                &mut key,
-                null_mut(),
-            )
+    pub fn snooze_duration_secs(self, snooze_count: u32) -> u64 {
+        let minutes = if snooze_count == 0 {
+            self.first_snooze_mins
+        } else {
+            self.repeat_snooze_mins
         };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "保存就寝设置失败：{}",
-                std::io::Error::from_raw_os_error(status as i32)
-            ));
-        }
-
-        let enabled = u32::from(self.enabled);
-        let minutes = self.minutes % 1440;
-        let skipped = self.skipped_night.map(|n| n as u64).unwrap_or(0);
-
-        let write_result = unsafe {
-            let s1 = RegSetValueExW(
-                key,
-                ENABLED_VALUE,
-                0,
-                REG_DWORD,
-                (&enabled as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let s2 = RegSetValueExW(
-                key,
-                MINUTES_VALUE,
-                0,
-                REG_DWORD,
-                (&minutes as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let s3 = RegSetValueExW(
-                key,
-                SKIPPED_VALUE,
-                0,
-                REG_QWORD,
-                (&skipped as *const u64).cast(),
-                std::mem::size_of::<u64>() as u32,
-            );
-            RegCloseKey(key);
-            if s1 != ERROR_SUCCESS {
-                s1
-            } else if s2 != ERROR_SUCCESS {
-                s2
-            } else {
-                s3
-            }
-        };
-
-        if write_result != ERROR_SUCCESS {
-            return Err(format!(
-                "保存就寝设置失败：{}",
-                std::io::Error::from_raw_os_error(write_result as i32)
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub fn snooze_duration_secs(snooze_count: u32) -> u64 {
-    if snooze_count == 0 {
-        FIRST_SNOOZE_SECS
-    } else {
-        REPEAT_SNOOZE_SECS
+        u64::from(minutes) * 60
     }
 }
 
@@ -291,48 +198,6 @@ pub fn format_overdue_duration(overdue_secs: u64) -> String {
     }
 }
 
-fn read_reg_u32(name: *const u16) -> Option<u32> {
-    let mut value = 0u32;
-    let mut bytes = std::mem::size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            name,
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut bytes,
-        )
-    };
-    if status == ERROR_FILE_NOT_FOUND || status != ERROR_SUCCESS {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-fn read_reg_u64(name: *const u16) -> Option<u64> {
-    let mut value = 0u64;
-    let mut bytes = std::mem::size_of::<u64>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            name,
-            RRF_RT_REG_QWORD,
-            null_mut(),
-            (&mut value as *mut u64).cast(),
-            &mut bytes,
-        )
-    };
-    if status == ERROR_SUCCESS && bytes == std::mem::size_of::<u64>() as u32 {
-        Some(value)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +219,7 @@ mod tests {
             enabled: true,
             minutes: 23 * 60,
             skipped_night: None,
+            ..BedtimeConfig::default()
         };
 
         // Daytime before wind-down
@@ -510,6 +376,7 @@ mod tests {
             enabled: true,
             minutes: 23 * 60,
             skipped_night: None,
+            ..BedtimeConfig::default()
         };
         let snap_2310 = cfg.evaluate(clk(2026, 12, 4, 23, 10, 0));
         cfg.skipped_night = Some(snap_2310.night_id);
@@ -537,6 +404,7 @@ mod tests {
             enabled: true,
             minutes: 30, // 00:30
             skipped_night: None,
+            ..BedtimeConfig::default()
         };
         let before = cfg.evaluate(clk(2026, 12, 4, 23, 59, 0));
         assert_eq!(before.phase, BedtimePhase::Daytime);
@@ -560,9 +428,14 @@ mod tests {
         cfg.step_minutes(-15);
         assert_eq!(cfg.format_time(), "23:45");
 
-        assert_eq!(snooze_duration_secs(0), 600);
-        assert_eq!(snooze_duration_secs(1), 300);
-        assert_eq!(snooze_duration_secs(5), 300);
+        assert_eq!(cfg.snooze_duration_secs(0), 600);
+        assert_eq!(cfg.snooze_duration_secs(1), 300);
+        assert_eq!(cfg.snooze_duration_secs(5), 300);
+
+        cfg.first_snooze_mins = 2;
+        cfg.repeat_snooze_mins = 17;
+        assert_eq!(cfg.snooze_duration_secs(0), 120);
+        assert_eq!(cfg.snooze_duration_secs(u32::MAX), 1020);
 
         let v0 = veil_intensity(0);
         let v15 = veil_intensity(15 * 60);

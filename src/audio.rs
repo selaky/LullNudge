@@ -1,7 +1,10 @@
 use std::{
     f64::consts::{FRAC_PI_2, PI, TAU},
-    ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc,
+    },
 };
 use windows::{
     Win32::{
@@ -16,16 +19,7 @@ use windows::{
     },
     core::PCSTR,
 };
-use windows_sys::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
-        System::Registry::*,
-    },
-    core::w,
-};
 
-const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
-const MODE_VALUE: *const u16 = w!("ReminderMode");
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
 const BITS_PER_SAMPLE: u16 = 16;
@@ -63,12 +57,13 @@ impl SoundCue {
 }
 
 pub struct SoundPlayer {
-    sender: mpsc::Sender<SoundCue>,
+    sender: mpsc::Sender<(SoundCue, u8)>,
+    config: Arc<(AtomicBool, AtomicU8)>,
 }
 
 impl SoundPlayer {
     pub fn spawn() -> Self {
-        let (sender, receiver) = mpsc::channel::<SoundCue>();
+        let (sender, receiver) = mpsc::channel::<(SoundCue, u8)>();
         std::thread::spawn(move || {
             let mut cache: [Option<Vec<u8>>; SoundCue::ALL.len()] = Default::default();
             while let Ok(mut latest) = receiver.recv() {
@@ -76,16 +71,50 @@ impl SoundPlayer {
                 while let Ok(next) = receiver.try_recv() {
                     latest = next;
                 }
-                let wav = cache[latest as usize].get_or_insert_with(|| synthesize_cue_wav(latest));
-                play_wav_sync(wav);
+                let (cue, volume) = latest;
+                let wav = cache[cue as usize].get_or_insert_with(|| synthesize_cue_wav(cue));
+                if volume == 100 {
+                    play_wav_sync(wav);
+                } else {
+                    play_wav_sync(&scale_wav_volume(wav, volume));
+                }
             }
         });
-        Self { sender }
+        Self {
+            sender,
+            config: Arc::new((AtomicBool::new(true), AtomicU8::new(100))),
+        }
+    }
+
+    pub fn set_config(&self, enabled: bool, volume: u8) {
+        self.config.1.store(volume.min(100), Ordering::Relaxed);
+        self.config.0.store(enabled, Ordering::Relaxed);
     }
 
     pub fn play(&self, cue: SoundCue) {
-        let _ = self.sender.send(cue);
+        if self.config.0.load(Ordering::Relaxed) {
+            self.preview(cue);
+        }
     }
+
+    pub fn preview(&self, cue: SoundCue) {
+        let volume = self.config.1.load(Ordering::Relaxed);
+        if volume > 0 {
+            let _ = self.sender.send((cue, volume));
+        }
+    }
+}
+
+// Our encoder always emits a 44-byte header followed by interleaved signed PCM.
+fn scale_wav_volume(wav: &[u8], volume: u8) -> Vec<u8> {
+    let mut scaled = wav.to_vec();
+    let gain = f64::from(volume.min(100)) / 100.0;
+    for bytes in scaled[44..].chunks_exact_mut(2) {
+        let sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+        let adjusted = (f64::from(sample) * gain).round() as i16;
+        bytes.copy_from_slice(&adjusted.to_le_bytes());
+    }
+    scaled
 }
 
 #[derive(Clone, Copy)]
@@ -436,69 +465,6 @@ impl VisualCueMode {
             Self::Enhanced => VisualCueLevel::Enhanced,
         }
     }
-
-    pub fn load() -> Self {
-        let mut value = 0u32;
-        let mut bytes = std::mem::size_of::<u32>() as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                MODE_VALUE,
-                RRF_RT_REG_DWORD,
-                null_mut(),
-                (&mut value as *mut u32).cast(),
-                &mut bytes,
-            )
-        };
-        if status == ERROR_FILE_NOT_FOUND || status != ERROR_SUCCESS {
-            return Self::default();
-        }
-        Self::from_u32(value).unwrap_or_default()
-    }
-
-    pub fn save(self) -> Result<(), String> {
-        let mut key = null_mut();
-        let status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                0,
-                null(),
-                0,
-                KEY_SET_VALUE,
-                null(),
-                &mut key,
-                null_mut(),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "保存视觉增强设置失败：{}",
-                std::io::Error::from_raw_os_error(status as i32)
-            ));
-        }
-        let value = self as u32;
-        let status = unsafe {
-            let status = RegSetValueExW(
-                key,
-                MODE_VALUE,
-                0,
-                REG_DWORD,
-                (&value as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            RegCloseKey(key);
-            status
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "保存视觉增强设置失败：{}",
-                std::io::Error::from_raw_os_error(status as i32)
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Checks whether the default Windows audio output endpoint is muted or effectively silent.
@@ -535,6 +501,53 @@ unsafe fn query_default_endpoint_muted() -> windows::core::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mute_blocks_play_but_not_preview_and_volume_is_captured_when_queued() {
+        let (sender, rx) = mpsc::channel();
+        let player = SoundPlayer {
+            sender,
+            config: Arc::default(),
+        };
+        player.set_config(false, 35);
+        player.play(SoundCue::GoldenEnter);
+        player.preview(SoundCue::RestDone);
+        player.set_config(true, 0);
+        player.play(SoundCue::Overdue);
+        player.preview(SoundCue::Overdue);
+        player.set_config(true, 200);
+        player.play(SoundCue::OptimalRest);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(SoundCue::RestDone, 35), (SoundCue::OptimalRest, 100)]
+        );
+    }
+
+    #[test]
+    fn volume_preserves_wav_header_and_scales_signed_stereo_samples_without_compounding() {
+        let mut wav = encode_pcm_wav(&[0.0; 3], &[0.0; 3], 1.0);
+        let samples = [i16::MIN, i16::MAX, -501, 501, 0, -2];
+        let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        wav[44..].copy_from_slice(&pcm);
+        for (volume, expected) in [
+            (0, [0; 6]),
+            (50, [-16384, 16384, -251, 251, 0, -1]),
+            (25, [-8192, 8192, -125, 125, 0, -1]),
+            (100, samples),
+            (255, samples),
+        ] {
+            let scaled = scale_wav_volume(&wav, volume);
+            assert_eq!(scaled[..44], wav[..44]);
+            assert_eq!(
+                scaled[44..],
+                expected
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(wav[44..], pcm);
+        }
+    }
 
     #[test]
     fn visual_cue_mode_resolves_and_cycles() {

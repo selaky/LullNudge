@@ -1,17 +1,13 @@
-use crate::model::{BONUS, WORK};
-use std::{
-    io,
-    ptr::{null, null_mut},
-};
+use crate::config::FocusConfig;
+use std::io;
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, HWND},
+        Foundation::HWND,
         System::{
             Power::{
                 HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
                 UnregisterPowerSettingNotification,
             },
-            Registry::*,
             RemoteDesktop::{
                 NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
                 WTSUnRegisterSessionNotification,
@@ -31,18 +27,14 @@ use windows_sys::{
             WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
         },
     },
-    core::{GUID, w},
+    core::GUID,
 };
 
-const SETTINGS_KEY: *const u16 = w!("Software\\LullNudge");
-const MODE_VALUE: *const u16 = w!("AwayMode");
 const TICKS_PER_SEC: u64 = 10_000_000;
 const TICKS_PER_MS: u64 = TICKS_PER_SEC / 1_000;
 const SLEEP_GAP_TICKS: u64 = 5 * TICKS_PER_SEC;
 const PROMPT_TIMEOUT_TICKS: u64 = RETURN_PROMPT_TIMEOUT_SECS * TICKS_PER_SEC;
 
-pub const IDLE_AWAY_SECS: u64 = 3 * 60;
-pub const CYCLE_RESET_AWAY_SECS: u64 = 10 * 60;
 pub const RETURN_PROMPT_TIMEOUT_SECS: u64 = 30;
 pub const IDLE_NUDGE_NORMAL_SECS: [u64; 2] = [10 * 60, 20 * 60];
 pub const IDLE_NUDGE_URGENT_SECS: [u64; 2] = [5 * 60, 15 * 60];
@@ -82,62 +74,34 @@ impl AwayMode {
             Self::Off => Self::LockOnly,
         }
     }
+}
 
-    pub fn load() -> Self {
-        let mut value = 0u32;
-        let mut bytes = size_of::<u32>() as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                MODE_VALUE,
-                RRF_RT_REG_DWORD,
-                null_mut(),
-                (&mut value as *mut u32).cast(),
-                &mut bytes,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Self::default();
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PresenceConfig {
+    pub mode: AwayMode,
+    pub idle_pause_mins: u32,
+    pub cycle_reset_mins: u32,
+    pub idle_nudge_enabled: bool,
+}
+
+impl Default for PresenceConfig {
+    fn default() -> Self {
+        Self {
+            mode: AwayMode::Auto,
+            idle_pause_mins: 3,
+            cycle_reset_mins: 10,
+            idle_nudge_enabled: true,
         }
-        Self::from_u32(value).unwrap_or_default()
+    }
+}
+
+impl PresenceConfig {
+    pub fn idle_pause_secs(self) -> u64 {
+        u64::from(self.idle_pause_mins) * 60
     }
 
-    pub fn save(self) -> Result<(), String> {
-        let mut key = null_mut();
-        let status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                SETTINGS_KEY,
-                0,
-                null(),
-                0,
-                KEY_SET_VALUE,
-                null(),
-                &mut key,
-                null_mut(),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32).to_string());
-        }
-        let value = self as u32;
-        let status = unsafe {
-            let status = RegSetValueExW(
-                key,
-                MODE_VALUE,
-                0,
-                REG_DWORD,
-                (&value as *const u32).cast(),
-                size_of::<u32>() as u32,
-            );
-            RegCloseKey(key);
-            status
-        };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32).to_string());
-        }
-        Ok(())
+    pub fn cycle_reset_secs(self) -> u64 {
+        u64::from(self.cycle_reset_mins) * 60
     }
 }
 
@@ -257,7 +221,8 @@ enum State {
 }
 
 pub struct PresenceTracker {
-    mode: AwayMode,
+    config: PresenceConfig,
+    focus: FocusConfig,
     state: State,
     // Keep the active clock intact during suspicion so changing mode can undo the rollback.
     work_anchor_ticks: u64,
@@ -268,9 +233,10 @@ pub struct PresenceTracker {
 
 impl PresenceTracker {
     /// Send the first sample at startup to establish the baseline for sleep detection.
-    pub fn new(mode: AwayMode, now_ticks: u64) -> Self {
+    pub fn new(config: PresenceConfig, focus: FocusConfig, now_ticks: u64) -> Self {
         Self {
-            mode,
+            config,
+            focus,
             state: State::Active,
             work_anchor_ticks: now_ticks,
             work_base_ticks: 0,
@@ -279,18 +245,27 @@ impl PresenceTracker {
         }
     }
 
-    pub fn mode(&self) -> AwayMode {
-        self.mode
+    pub fn config(&self) -> PresenceConfig {
+        self.config
     }
 
-    pub fn set_mode(&mut self, mode: AwayMode, now_ticks: u64) {
-        self.mode = mode;
-        match (mode, self.state) {
+    pub fn set_config(&mut self, config: PresenceConfig, now_ticks: u64) {
+        self.config = config;
+        match (config.mode, self.state) {
             (AwayMode::Off, State::Active | State::Resting) => {}
             (AwayMode::Off, _) => self.start_work(now_ticks, self.worked_ticks(now_ticks)),
             (AwayMode::LockOnly, State::SuspectedAway { .. }) => self.state = State::Active,
+            (AwayMode::Auto, State::SuspectedAway { span, .. })
+                if span.secs() < config.idle_pause_secs() =>
+            {
+                self.state = State::Active;
+            }
             _ => {}
         }
+    }
+
+    pub fn set_focus_config(&mut self, focus: FocusConfig) {
+        self.focus = focus;
     }
 
     pub fn state(&self) -> PresenceState {
@@ -369,7 +344,7 @@ impl PresenceTracker {
         self.idle_floor_secs = 0;
         let (_, sleep_ticks) = signal.elapsed(self.previous.replace(signal));
         if self.strong_signal(signal, sleep_ticks)
-            || (self.mode == AwayMode::Auto && signal.idle_secs >= POST_REST_IDLE_SECS)
+            || (self.config.mode == AwayMode::Auto && signal.idle_secs >= POST_REST_IDLE_SECS)
         {
             self.state = State::WaitingAfterRest;
         } else {
@@ -406,7 +381,7 @@ impl PresenceTracker {
             now_ticks,
             now_ticks.saturating_sub(prompt.returned_at_ticks),
         );
-        prompt.idle_ticks / TICKS_PER_SEC >= CYCLE_RESET_AWAY_SECS
+        prompt.idle_ticks / TICKS_PER_SEC >= self.config.cycle_reset_secs()
     }
 
     pub fn resolve_return_stayed(&mut self, now_ticks: u64) -> ReturnResolution {
@@ -422,16 +397,16 @@ impl PresenceTracker {
     }
 
     fn strong_signal(&self, signal: PresenceSignal, sleep_ticks: u64) -> bool {
-        self.mode != AwayMode::Off
+        self.config.mode != AwayMode::Off
             && (signal.session_locked
                 || sleep_ticks != 0
-                || (self.mode == AwayMode::Auto && signal.display_off))
+                || (self.config.mode == AwayMode::Auto && signal.display_off))
     }
 
     /// Incorporates one sample and emits at most one event. Nudge indices are zero-based.
     pub fn update(&mut self, signal: PresenceSignal) -> Option<PresenceEvent> {
         let previous = self.previous.replace(signal);
-        if self.mode == AwayMode::Off || matches!(self.state, State::Resting) {
+        if self.config.mode == AwayMode::Off || matches!(self.state, State::Resting) {
             return None;
         }
 
@@ -454,9 +429,9 @@ impl PresenceTracker {
                 self.enter_confirmed(signal, sleep_ticks, previous);
             }
             State::Active
-                if self.mode == AwayMode::Auto
+                if self.config.mode == AwayMode::Auto
                     && !signal.fullscreen_busy
-                    && effective_idle_secs >= IDLE_AWAY_SECS =>
+                    && effective_idle_secs >= self.config.idle_pause_secs() =>
             {
                 self.state = State::SuspectedAway {
                     span: AwaySpan {
@@ -504,14 +479,14 @@ impl PresenceTracker {
                         span,
                         prior_work_ticks,
                     };
-                } else if span.secs() < IDLE_AWAY_SECS {
+                } else if span.secs() < self.config.idle_pause_secs() {
                     self.start_work(now, prior_work_ticks);
                     return Some(PresenceEvent::Resumed);
                 } else {
                     self.start_work(now, 0);
                     return Some(PresenceEvent::SilentReset {
                         away_secs: span.secs(),
-                        reset_cycle: span.secs() >= CYCLE_RESET_AWAY_SECS,
+                        reset_cycle: span.secs() >= self.config.cycle_reset_secs(),
                     });
                 }
             }
@@ -564,7 +539,7 @@ impl PresenceTracker {
         else {
             return None;
         };
-        let thresholds = if *prior_work_ticks >= (WORK - BONUS) * TICKS_PER_SEC {
+        let thresholds = if *prior_work_ticks >= self.focus.golden_start_secs() * TICKS_PER_SEC {
             IDLE_NUDGE_URGENT_SECS
         } else {
             IDLE_NUDGE_NORMAL_SECS
@@ -576,10 +551,13 @@ impl PresenceTracker {
         }
         let nudge_index = next_count - 1;
         *nudges_sent = next_count;
-        Some(PresenceEvent::IdleNudge {
-            idle_secs,
-            nudge_index,
-        })
+        // Consume muted thresholds too, so re-enabling never replays an old nudge.
+        self.config
+            .idle_nudge_enabled
+            .then_some(PresenceEvent::IdleNudge {
+                idle_secs,
+                nudge_index,
+            })
     }
 }
 
@@ -688,6 +666,7 @@ pub unsafe fn parse_display_state_lparam(lparam: isize) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{BONUS, WORK};
 
     fn sample(secs: u64, idle_secs: u64) -> PresenceSignal {
         PresenceSignal {
@@ -706,13 +685,20 @@ mod tests {
     }
 
     fn tracker(mode: AwayMode) -> PresenceTracker {
-        let mut tracker = PresenceTracker::new(mode, 0);
+        let mut tracker = PresenceTracker::new(
+            PresenceConfig {
+                mode,
+                ..Default::default()
+            },
+            FocusConfig::default(),
+            0,
+        );
         assert_eq!(tracker.update(sample(0, 0)), None);
         tracker
     }
 
     #[test]
-    fn away_mode_cycles_and_matches_registry_values() {
+    fn away_mode_cycles_and_matches_numeric_values() {
         use AwayMode::*;
         assert_eq!(AwayMode::default(), Auto);
         for (value, mode, next, prev) in [
@@ -726,6 +712,55 @@ mod tests {
             assert_eq!(mode.prev(), prev);
         }
         assert_eq!(AwayMode::from_u32(3).unwrap_or_default(), Auto);
+    }
+
+    #[test]
+    fn editing_idle_threshold_restores_clock_and_changes_return_reset() {
+        let mut tracker = tracker(AwayMode::Auto);
+        tracker.update(sample(480, 180));
+        assert_eq!(tracker.worked_secs(480 * TICKS_PER_SEC), 300);
+        let mut config = tracker.config();
+        config.idle_pause_mins = 4;
+        config.cycle_reset_mins = 5;
+        tracker.set_config(config, 480 * TICKS_PER_SEC);
+        assert_eq!(tracker.worked_secs(480 * TICKS_PER_SEC), 480);
+        tracker.update(sample(539, 239));
+        assert!(!tracker.is_away());
+        tracker.update(sample(540, 240));
+        assert!(tracker.is_away());
+        assert_eq!(tracker.worked_secs(540 * TICKS_PER_SEC), 300);
+        assert_eq!(
+            tracker.update(sample(600, 0)),
+            Some(PresenceEvent::ReturnPromptOpened)
+        );
+        assert_eq!(
+            tracker.resolve_return_left(601 * TICKS_PER_SEC),
+            ReturnResolution::ConfirmedLeft { reset_cycle: true }
+        );
+    }
+
+    #[test]
+    fn muted_nudge_is_not_replayed_and_urgency_follows_custom_focus() {
+        let mut tracker = tracker(AwayMode::Auto);
+        tracker.set_focus_config(FocusConfig {
+            work_mins: 6,
+            bonus_mins: 0,
+            ..Default::default()
+        });
+        let mut cfg = tracker.config();
+        cfg.idle_nudge_enabled = false;
+        tracker.set_config(cfg, 0);
+        assert_eq!(tracker.update(sample(660, 300)), None);
+        cfg.idle_nudge_enabled = true;
+        tracker.set_config(cfg, 660 * TICKS_PER_SEC);
+        assert_eq!(tracker.update(sample(661, 301)), None);
+        assert_eq!(
+            tracker.update(sample(1260, 900)),
+            Some(PresenceEvent::IdleNudge {
+                idle_secs: 900,
+                nudge_index: 1
+            })
+        );
     }
 
     #[test]
@@ -806,8 +841,14 @@ mod tests {
         let mut tracker = tracker(AwayMode::Auto);
         tracker.update(sample(180, 180));
         assert_eq!(tracker.worked_secs(210 * TICKS_PER_SEC), 0);
-        tracker.set_mode(AwayMode::LockOnly, 210 * TICKS_PER_SEC);
-        assert_eq!(tracker.mode(), AwayMode::LockOnly);
+        tracker.set_config(
+            PresenceConfig {
+                mode: AwayMode::LockOnly,
+                ..tracker.config()
+            },
+            210 * TICKS_PER_SEC,
+        );
+        assert_eq!(tracker.config().mode, AwayMode::LockOnly);
         assert_eq!(tracker.state(), PresenceState::Active);
         assert_eq!(tracker.worked_secs(210 * TICKS_PER_SEC), 210);
     }
@@ -829,7 +870,13 @@ mod tests {
                     Some(PresenceEvent::ReturnPromptOpened)
                 );
             }
-            tracker.set_mode(AwayMode::Off, 485 * TICKS_PER_SEC);
+            tracker.set_config(
+                PresenceConfig {
+                    mode: AwayMode::Off,
+                    ..tracker.config()
+                },
+                485 * TICKS_PER_SEC,
+            );
             assert!(!tracker.is_away());
             assert_eq!(tracker.pending_return(485 * TICKS_PER_SEC), None);
             assert_eq!(tracker.worked_secs(485 * TICKS_PER_SEC), remaining_work);

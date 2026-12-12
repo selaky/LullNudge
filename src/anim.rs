@@ -1,14 +1,6 @@
 use crate::audio::VisualCueLevel;
-use crate::model::{BONUS, LIMIT, WORK};
+use crate::config::FocusConfig;
 use std::f32::consts::TAU;
-
-pub const OVERDUE_STAGE2: u64 = 30 * 60;
-pub const OVERDUE_STAGE3: u64 = 40 * 60;
-
-pub const GOLDEN_FINALE_SECS: u64 = 60;
-pub const GOLDEN_FINAL_30S: u64 = 30;
-pub const GOLDEN_FINALE_START: u64 = LIMIT - GOLDEN_FINALE_SECS;
-pub const GOLDEN_FINAL_30_START: u64 = LIMIT - GOLDEN_FINAL_30S;
 
 pub const MILESTONE_GOLDEN_ENTER: usize = 0;
 pub const MILESTONE_OPTIMAL: usize = 1;
@@ -44,13 +36,17 @@ pub enum WorkPhase {
 
 impl WorkPhase {
     pub fn from_worked(worked: u64) -> Self {
-        if worked < WORK - BONUS {
+        Self::from_worked_with_config(worked, FocusConfig::default())
+    }
+
+    pub fn from_worked_with_config(worked: u64, cfg: FocusConfig) -> Self {
+        if worked < cfg.golden_start_secs() {
             Self::Work
-        } else if worked <= LIMIT {
+        } else if cfg.is_double_bonus(worked) {
             Self::Golden
-        } else if worked < OVERDUE_STAGE2 {
+        } else if worked < cfg.overdue_stage2_secs() {
             Self::Overdue1
-        } else if worked < OVERDUE_STAGE3 {
+        } else if worked < cfg.overdue_stage3_secs() {
             Self::Overdue2
         } else {
             Self::Overdue3
@@ -369,6 +365,7 @@ pub struct VisualFrame {
 }
 
 pub struct Animator {
+    focus: FocusConfig,
     clock: f32,
     breath_phase: f32,
     last_worked_sec: u64,
@@ -415,6 +412,7 @@ impl Default for Animator {
 impl Animator {
     pub fn new() -> Self {
         Self {
+            focus: FocusConfig::default(),
             clock: 0.0,
             breath_phase: 0.0,
             last_worked_sec: 0,
@@ -447,6 +445,23 @@ impl Animator {
             hover_t: 0.0,
             rng: 0x5EED_CAFE,
         }
+    }
+
+    pub fn set_focus_config(&mut self, cfg: FocusConfig) {
+        self.focus = cfg;
+        self.nudge_timer = 0.0;
+    }
+
+    pub fn trigger_preview(&mut self, level: VisualCueLevel) {
+        if self.presence == PresenceVisual::Away {
+            // Away frames have their own wave and peek timeline.
+            self.trigger_idle_nudge(level);
+            return;
+        }
+        self.presence = PresenceVisual::Present;
+        self.ripples.clear();
+        self.edge_flash = None;
+        self.trigger_milestone(MILESTONE_GOLDEN_ENTER, level);
     }
 
     pub fn reset(&mut self) {
@@ -730,7 +745,7 @@ impl Animator {
         if !matches!(bedtime, BedtimeVisual::None) {
             return true;
         }
-        if WorkPhase::from_worked(worked) != WorkPhase::Work {
+        if WorkPhase::from_worked_with_config(worked, self.focus) != WorkPhase::Work {
             return true;
         }
         self.last_tone == AWAY_TONE
@@ -803,19 +818,22 @@ impl Animator {
         }
         let worked_f = worked as f32 + self.subsec_accum;
 
-        let phase = WorkPhase::from_worked(worked);
+        let phase = WorkPhase::from_worked_with_config(worked, self.focus);
         let enhanced = level.is_enhanced();
         let bedtime_takeover = matches!(
             bedtime,
             BedtimeVisual::LastCall { .. } | BedtimeVisual::PastBedtime { .. }
         );
-        let in_golden_finale =
-            !bedtime_takeover && phase == WorkPhase::Golden && worked >= GOLDEN_FINALE_START;
+        let in_golden_finale = !bedtime_takeover
+            && phase == WorkPhase::Golden
+            && worked >= self.focus.golden_finale_start_secs();
         let in_bedtime_fuse = matches!(bedtime, BedtimeVisual::LastCall { .. });
         let finale_urgency = if let BedtimeVisual::LastCall { ratio } = bedtime {
             (1.0 - ratio).clamp(0.0, 1.0)
         } else if in_golden_finale {
-            ((worked_f - GOLDEN_FINALE_START as f32) / GOLDEN_FINALE_SECS as f32).clamp(0.0, 1.0)
+            ((worked_f - self.focus.golden_finale_start_secs() as f32)
+                / self.focus.golden_finale_secs() as f32)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -844,8 +862,8 @@ impl Animator {
 
         let insistence = if let BedtimeVisual::PastBedtime { intensity, .. } = bedtime {
             intensity.clamp(0.0, 1.0)
-        } else if worked > OVERDUE_STAGE3 {
-            ((worked - OVERDUE_STAGE3) as f32 / (20.0 * 60.0)).clamp(0.0, 1.0)
+        } else if worked > self.focus.overdue_stage3_secs() {
+            ((worked - self.focus.overdue_stage3_secs()) as f32 / (20.0 * 60.0)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1018,7 +1036,7 @@ impl Animator {
                     }
                 }
                 _ => match phase {
-                    WorkPhase::Golden if worked >= GOLDEN_FINAL_30_START => {
+                    WorkPhase::Golden if worked >= self.focus.golden_final_30_start_secs() => {
                         self.nudge_timer += dt;
                         if self.nudge_timer >= 15.0 && !cursor_near {
                             self.nudge_timer = 0.0;
@@ -1048,7 +1066,9 @@ impl Animator {
                             }
                         }
                     }
-                    WorkPhase::Golden if enhanced && worked < GOLDEN_FINALE_START => {
+                    WorkPhase::Golden
+                        if enhanced && worked < self.focus.golden_finale_start_secs() =>
+                    {
                         self.nudge_timer += dt;
                         if self.nudge_timer >= 75.0 && !cursor_near {
                             self.nudge_timer = 0.0;
@@ -1250,14 +1270,13 @@ impl Animator {
 
         // Spawn & advance luminous embers in Golden final 30s, Overdue2/3, or Bedtime LastCall/PastBedtime
         if !dragging {
-            let golden_final_30 =
-                !bedtime_takeover && phase == WorkPhase::Golden && worked >= GOLDEN_FINAL_30_START;
+            let golden_final_30 = !bedtime_takeover
+                && phase == WorkPhase::Golden
+                && worked >= self.focus.golden_final_30_start_secs();
             let bedtime_embers = match bedtime {
-                BedtimeVisual::LastCall { ratio } if ratio < 0.25 => Some((
-                    if enhanced { 0.90 } else { 0.55 },
-                    3usize,
-                    finale_urgency,
-                )),
+                BedtimeVisual::LastCall { ratio } if ratio < 0.25 => {
+                    Some((if enhanced { 0.90 } else { 0.55 }, 3usize, finale_urgency))
+                }
                 BedtimeVisual::PastBedtime { intensity, .. } => Some((
                     (0.55 + intensity * 0.75) * if enhanced { 1.25 } else { 1.0 },
                     5usize,
@@ -1416,7 +1435,7 @@ impl Animator {
         let fill_ratio = match bedtime {
             BedtimeVisual::LastCall { ratio } => ratio.clamp(0.0, 1.0),
             BedtimeVisual::PastBedtime { snooze_ratio, .. } => snooze_ratio.clamp(0.0, 1.0),
-            _ => (worked as f32 / LIMIT as f32).clamp(0.0, 1.0),
+            _ => (worked as f32 / self.focus.limit_secs().max(1) as f32).clamp(0.0, 1.0),
         };
 
         let golden_fuse_alpha = ease_out_cubic(self.fuse_alpha) * if enhanced { 1.15 } else { 1.0 };
@@ -1522,7 +1541,8 @@ impl Animator {
             }
         }
 
-        let mut fill_ratio = (worked as f32 / LIMIT as f32).clamp(0.0, 1.0);
+        let mut fill_ratio =
+            (worked as f32 / self.focus.limit_secs().max(1) as f32).clamp(0.0, 1.0);
         if returning {
             if let Some(pos) = shimmer {
                 glow = 0.26 * (std::f32::consts::PI * pos).sin();
@@ -1539,7 +1559,7 @@ impl Animator {
         let glow_level = glow + hover_boost * 0.28;
         VisualFrame {
             palette,
-            phase: WorkPhase::from_worked(worked),
+            phase: WorkPhase::from_worked_with_config(worked, self.focus),
             worked,
             fill_ratio,
             glow_level,
@@ -1828,6 +1848,98 @@ fn heartbeat_wave(phase_turns: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_bonus_goes_directly_to_overdue_at_the_work_target() {
+        let focus = FocusConfig {
+            work_mins: 5,
+            bonus_mins: 0,
+            ..Default::default()
+        };
+        let mut anim = Animator::new();
+        anim.set_focus_config(focus);
+        assert!(!anim.needs_high_fps(299, false, false));
+        assert!(anim.needs_high_fps(300, false, false));
+        for (worked, phase) in [
+            (299, WorkPhase::Work),
+            (300, WorkPhase::Overdue1),
+            (719, WorkPhase::Overdue1),
+            (720, WorkPhase::Overdue2),
+            (1319, WorkPhase::Overdue2),
+            (1320, WorkPhase::Overdue3),
+        ] {
+            let frame = anim.step(
+                0.05,
+                worked,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            );
+            assert_eq!(frame.phase, phase);
+            assert_eq!((frame.finale_urgency, frame.golden_fuse_alpha), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn live_focus_change_retimes_fill_finale_and_away_frame() {
+        let mut anim = Animator::new();
+        let step = |anim: &mut Animator, worked| {
+            anim.step(
+                0.0,
+                worked,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                -180.0,
+                180.0,
+            )
+        };
+        assert_eq!(step(&mut anim, 390).phase, WorkPhase::Work);
+        anim.set_focus_config(FocusConfig {
+            work_mins: 5,
+            bonus_mins: 2,
+            ..Default::default()
+        });
+        let frame = step(&mut anim, 390);
+        assert_eq!(frame.phase, WorkPhase::Golden);
+        assert_eq!(frame.finale_urgency, 0.5);
+        assert_eq!(frame.fill_ratio, 390.0 / 420.0);
+        anim.set_away(true);
+        assert_eq!(step(&mut anim, 210).fill_ratio, 0.5);
+        assert_eq!(step(&mut anim, 420).phase, WorkPhase::Golden);
+        assert_eq!(step(&mut anim, 421).phase, WorkPhase::Overdue1);
+    }
+
+    #[test]
+    fn preview_plays_at_both_levels_during_work_and_away_then_settles() {
+        for away in [false, true] {
+            for level in [VisualCueLevel::Standard, VisualCueLevel::Enhanced] {
+                let mut anim = Animator::new();
+                anim.set_away(away);
+                anim.trigger_preview(level);
+                assert!(anim.needs_high_fps(10, false, false));
+                let mut peak = 0.0_f32;
+                let mut flashed = false;
+                let mut shimmered = false;
+                for _ in 0..100 {
+                    let frame = anim.step(0.05, 10, level, false, false, false, -180.0, 180.0);
+                    if anim.ripples().iter().any(|r| r.alpha() > 0.1) {
+                        peak = peak.max(frame.capsule_inward);
+                        flashed |= frame.edge_ribbon > 0.3;
+                        shimmered |= frame.shimmer.is_some();
+                    }
+                }
+                assert!(peak > 5.0);
+                assert_eq!(flashed, level.is_enhanced());
+                assert!(level.is_enhanced() || shimmered);
+                assert!(!anim.needs_high_fps(10, false, false));
+            }
+        }
+    }
 
     #[test]
     fn phases_map_to_expected_time_windows() {

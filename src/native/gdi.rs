@@ -100,7 +100,16 @@ impl Path {
     }
 }
 
+#[cfg(test)]
+mod audit;
+#[cfg(test)]
+pub(super) use audit::TextAudit;
+
 pub(super) struct Surface {
+    #[cfg(test)]
+    pixels: *mut u32,
+    #[cfg(test)]
+    audit: std::cell::RefCell<Option<Vec<TextAudit>>>,
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
@@ -108,7 +117,6 @@ pub(super) struct Surface {
     graphics: *mut GpGraphics,
     pub(super) width: i32,
     pub(super) height: i32,
-    pub(super) scale: f32,
 }
 
 impl Surface {
@@ -120,6 +128,10 @@ impl Surface {
         let width = width.max(1);
         let height = height.max(1);
         let mut surface = Self {
+            #[cfg(test)]
+            pixels: null_mut(),
+            #[cfg(test)]
+            audit: Default::default(),
             dc: null_mut(),
             bitmap: null_mut(),
             previous: null_mut(),
@@ -127,7 +139,6 @@ impl Surface {
             graphics: null_mut(),
             width,
             height,
-            scale,
         };
         unsafe {
             surface.dc = CreateCompatibleDC(null_mut());
@@ -157,6 +168,10 @@ impl Surface {
             );
             if surface.bitmap.is_null() {
                 return Err(handle_error("CreateDIBSection"));
+            }
+            #[cfg(test)]
+            {
+                surface.pixels = pixels.cast();
             }
             surface.previous = SelectObject(surface.dc, surface.bitmap);
             if surface.previous.is_null() {
@@ -200,6 +215,16 @@ impl Surface {
         Ok(surface)
     }
 
+    #[cfg(test)]
+    pub(super) fn enable_text_audit(&self) {
+        self.audit.replace(Some(Vec::new()));
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_text_audit(&self) -> Vec<TextAudit> {
+        self.audit.take().expect("text audit not enabled")
+    }
+
     pub(super) fn set_transform(&self, [m11, m12, m21, m22, dx, dy]: [f32; 6]) {
         unsafe {
             let matrix = GdipResource::create(
@@ -215,6 +240,43 @@ impl Surface {
             gdip(GdipSetClipPath(
                 self.graphics,
                 path.ptr(),
+                CombineModeReplace,
+            ))
+        }
+    }
+
+    pub(super) fn intersect_clip_path(&self, path: &Path) {
+        unsafe {
+            gdip(GdipSetClipPath(
+                self.graphics,
+                path.ptr(),
+                CombineModeIntersect,
+            ))
+        }
+    }
+
+    pub(super) fn save_graphics(&self) -> u32 {
+        let mut state = 0;
+        unsafe {
+            gdip(GdipSaveGraphics(self.graphics, &mut state));
+        }
+        state
+    }
+
+    pub(super) fn restore_graphics(&self, state: u32) {
+        unsafe {
+            gdip(GdipRestoreGraphics(self.graphics, state));
+        }
+    }
+
+    pub(super) fn clip_rect(&self, x: f32, y: f32, w: f32, h: f32) {
+        unsafe {
+            gdip(GdipSetClipRect(
+                self.graphics,
+                x,
+                y,
+                w,
+                h,
                 CombineModeReplace,
             ))
         }
@@ -609,6 +671,8 @@ impl Surface {
             FontStyleRegular
         };
         let Some(font) = Self::font(families, size, style) else {
+            #[cfg(test)]
+            assert!(self.audit.borrow().is_none(), "no font for {text:?}");
             return;
         };
         unsafe {
@@ -621,8 +685,29 @@ impl Surface {
                 format.ptr,
                 StringAlignmentCenter,
             ));
+            gdip(GdipSetStringFormatTrimming(
+                format.ptr,
+                StringTrimmingEllipsisCharacter,
+            ));
             let brush = Self::brush(color);
             let string = wide(text);
+            #[cfg(test)]
+            let before = self.audit.borrow().is_some().then(|| {
+                let snapshot = audit::Snapshot::capture(self, rect);
+                let mut fitted = 0;
+                gdip(GdipMeasureString(
+                    self.graphics,
+                    string.as_ptr(),
+                    (string.len() - 1) as i32,
+                    font.ptr,
+                    &rect,
+                    format.ptr,
+                    &mut RectF::default(),
+                    &mut fitted,
+                    null_mut(),
+                ));
+                (snapshot, fitted)
+            });
             gdip(GdipDrawString(
                 self.graphics,
                 string.as_ptr(),
@@ -632,6 +717,22 @@ impl Surface {
                 format.ptr,
                 brush.ptr.cast(),
             ));
+            #[cfg(test)]
+            if let Some((snapshot, fitted)) = before {
+                let (ink_pixels, white, black) = snapshot.diff(color);
+                self.audit.borrow_mut().as_mut().unwrap().push(TextAudit {
+                    text: text.to_owned(),
+                    size,
+                    rect,
+                    fg_color: color,
+                    chars_fitted: fitted as usize,
+                    utf16_len: string.len() - 1,
+                    ink_pixels,
+                    fully_onscreen: snapshot.fully_onscreen,
+                    white,
+                    black,
+                });
+            }
         }
     }
 

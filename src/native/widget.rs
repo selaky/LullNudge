@@ -7,7 +7,6 @@ use super::{
 use crate::{
     anim::{VisualFrame, WorkPhase},
     bedtime::{BedtimePhase, format_overdue_duration},
-    model::LIMIT,
 };
 use std::result::Result::Ok;
 use std::{mem::size_of, ptr::null_mut};
@@ -409,7 +408,7 @@ impl App {
             self.bedtime.phase,
             BedtimePhase::LastCall { .. } | BedtimePhase::PastBedtime { .. }
         ) {
-            for dot in 0..3 {
+            for dot in 0..u64::from(self.config.focus.long_rest_interval) {
                 let cy = 148.0 - dot as f32 * 12.0;
                 if self.session.cycle >= dot {
                     surface.ellipse(3.6, cy - 3.4, 6.8, 6.8, 0x38ffffff);
@@ -838,7 +837,7 @@ impl App {
             _ => match frame.phase {
                 WorkPhase::Work => "专注中".to_owned(),
                 WorkPhase::Golden => {
-                    let rem = LIMIT.saturating_sub(frame.worked);
+                    let rem = self.config.focus.limit_secs().saturating_sub(frame.worked);
                     if rem <= 60 {
                         format!("即将结束 · {:02}:{:02}", rem / 60, rem % 60)
                     } else {
@@ -846,7 +845,7 @@ impl App {
                     }
                 }
                 WorkPhase::Overdue1 | WorkPhase::Overdue2 | WorkPhase::Overdue3 => {
-                    let over = frame.worked.saturating_sub(LIMIT);
+                    let over = frame.worked.saturating_sub(self.config.focus.limit_secs());
                     format!("已超时 +{:02}:{:02}", over / 60, over % 60)
                 }
             },
@@ -895,7 +894,7 @@ impl App {
             }
             BedtimePhase::LastCall { .. } => {
                 surface.text_aligned(
-                    &format!("就寝 {}", self.bedtime_config.format_time()),
+                    &format!("就寝 {}", self.config.bedtime.format_time()),
                     "Microsoft YaHei UI",
                     12.5,
                     false,
@@ -910,16 +909,22 @@ impl App {
                 );
             }
             _ => {
-                for dot in 0..3 {
-                    let dx = x + 16.0 + dot as f32 * 10.0;
-                    let dy = y + 74.0;
+                let interval = u64::from(self.config.focus.long_rest_interval);
+                let spacing = if interval > 3 { 8.0 } else { 10.0 };
+                for dot in 0..interval {
+                    let dx = x + 16.0 + (dot % 4) as f32 * spacing;
+                    let dy = if interval > 4 {
+                        y + 70.0 + (dot / 4) as f32 * 8.0
+                    } else {
+                        y + 74.0
+                    };
                     let lit = self.session.cycle >= dot;
                     surface.ellipse(dx, dy, 6.0, 6.0, if lit { 0xf2ffffff } else { 0x44ffffff });
                 }
                 let mid_label =
                     if self.bedtime.phase.is_winddown() && frame.phase != WorkPhase::Work {
-                        format!("{} 睡", self.bedtime_config.format_time())
-                    } else if self.session.cycle == 2 {
+                        format!("{} 睡", self.config.bedtime.format_time())
+                    } else if self.session.cycle + 1 >= interval {
                         "大休息".to_owned()
                     } else {
                         "小休息".to_owned()
@@ -1000,17 +1005,22 @@ impl App {
             y: self.position.y + self.capsule.height / 2,
         };
         let (info, scale) = monitor_at(center);
-        self.dock = Dock::snap(info.rcWork, scale, center);
-        self.anim.clear_patrol();
-        self.layout();
-        self.dock.save()
+        self.apply_dock(Dock::snap(info.rcWork, scale, center))
     }
 
     pub(super) fn reset_position(&mut self) -> Result<(), String> {
-        self.dock = Dock::default();
-        self.anim.clear_patrol();
-        self.layout();
-        self.dock.save()
+        self.apply_dock(Dock::default())
+    }
+
+    fn apply_dock(&mut self, dock: Dock) -> Result<(), String> {
+        let mut next = self.config;
+        next.dock = dock.to_config();
+        if next.dock == self.config.dock {
+            self.anim.clear_patrol();
+            self.layout();
+            return Ok(());
+        }
+        self.apply_config(next).inspect_err(|_| self.layout())
     }
 
     pub(super) fn cancel_drag(&mut self) {
