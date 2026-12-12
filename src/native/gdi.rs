@@ -410,6 +410,10 @@ impl Surface {
         if w <= 0.1 || h <= 0.1 || colors.len() < 2 {
             return;
         }
+        // GdipSetLinePresetBlend uses one count for both input arrays.
+        if colors.len() > 2 && colors.len() != positions.len() {
+            return;
+        }
         unsafe {
             let brush = GdipResource::create(
                 |out| {
@@ -856,6 +860,52 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatched_gradient_stops_leave_the_surface_untouched() {
+        let _gdiplus = GdiPlus::start().unwrap();
+        let surface = Surface::new(8, 8, 1.0);
+        surface.clear(0);
+        for positions in [&[][..], &[0.0, 1.0], &[0.0, 0.5, 1.0, 1.0]] {
+            surface.fill_linear_gradient_rect(
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+                PointF { X: 0.0, Y: 0.0 },
+                PointF { X: 8.0, Y: 0.0 },
+                &[0xffffffff; 3],
+                positions,
+            );
+        }
+        unsafe {
+            gdip(GdipFlush(surface.graphics, FlushIntentionSync));
+            let mut pixel = 0;
+            gdip(GdipBitmapGetPixel(surface.image, 4, 4, &mut pixel));
+            assert_eq!(pixel, 0);
+        }
+    }
+
+    #[test]
+    fn rest_done_shimmer_lights_the_middle_of_an_empty_capsule() {
+        crate::native::tests::with_test_app(|app| {
+            let center_alpha = |surface: &Surface| unsafe {
+                let mut pixel = 0;
+                gdip(GdipBitmapGetPixel(surface.image, 7, 80, &mut pixel));
+                pixel >> 24
+            };
+            app.presence.reset_work(crate::native::now());
+            app.render_work_frame(0.0);
+            let empty = center_alpha(&app.capsule);
+            app.anim
+                .trigger_rest_done(crate::audio::VisualCueLevel::Standard);
+            // Halfway through the 1.1s sweep.
+            for _ in 0..5 {
+                app.render_work_frame(0.11);
+            }
+            assert!(center_alpha(&app.capsule) > empty + 80);
+        });
+    }
 
     #[test]
     fn missing_font_renders_via_named_or_generic_fallback() {

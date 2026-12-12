@@ -34,9 +34,14 @@ impl App {
         let height = rect.bottom - rect.top;
         unsafe {
             self.capsule = Surface::new(width, height, self.scale);
+            // Fit the whole liquid column when the dock is shorter than 160 logical pixels.
             if self.dock.edge.horizontal() {
+                let along = (width as f32 / 160.0).min(scale);
                 self.capsule
-                    .set_transform([0.0, scale, -scale, 0.0, 160.0 * scale, 0.0]);
+                    .set_transform([0.0, scale, -along, 0.0, 160.0 * along, 0.0]);
+            } else if height < (160.0 * scale).round() as i32 {
+                self.capsule
+                    .set_transform([scale, 0.0, 0.0, height as f32 / 160.0, 0.0, 0.0]);
             }
 
             // Ambient click-through aura strip covering the entire docked edge of this monitor
@@ -278,7 +283,9 @@ impl App {
             );
 
             // Liquid fill column
-            let height = 160.0 * frame.fill_ratio;
+            // Give the shimmer a film to sweep across even just after a rest reset.
+            let min_fill = if frame.shimmer.is_some() { 0.004 } else { 0.0 };
+            let height = 160.0 * frame.fill_ratio.max(min_fill);
             if height > 0.5 {
                 let top_y = 160.0 - height;
                 let liq_alpha =
@@ -1099,10 +1106,14 @@ impl App {
             WM_MOUSELEAVE => {
                 if self.hovered {
                     self.hovered = false;
+                    if self.presence.is_away() {
+                        self.render_work_frame(0.0);
+                    }
                     self.update_timer_cadence();
                 }
             }
-            WM_LBUTTONUP | CANCEL_DRAG if self.drag.is_some() => {
+            CANCEL_DRAG => self.cancel_drag(),
+            WM_LBUTTONUP if self.drag.is_some() => {
                 let drag = self.drag.take().unwrap();
                 unsafe {
                     if GetCapture() == self.monitor {
@@ -1115,10 +1126,13 @@ impl App {
                     if self.pending_layout {
                         self.layout();
                     }
-                    if message.message == WM_LBUTTONUP && !self.overlay_active() {
+                    if !self.overlay_active() {
                         let tick_now = now();
+                        self.update_presence(tick_now);
                         self.update_bedtime(tick_now, false);
-                        if !self.try_begin_bedtime_curtain(tick_now, false) {
+                        if self.bedtime_curtain_due(tick_now) {
+                            self.try_begin_bedtime_curtain(tick_now, false);
+                        } else {
                             self.begin_rest();
                         }
                     }
@@ -1144,14 +1158,6 @@ impl App {
                     && message.pt.y <= self.position.y + self.capsule.height + margin;
                 if in_bounds && !self.overlay_active() && self.drag.is_none() {
                     self.show_menu();
-                }
-            }
-            CANCEL_DRAG if self.right_down => {
-                self.right_down = false;
-                unsafe {
-                    if GetCapture() == self.monitor {
-                        ReleaseCapture();
-                    }
                 }
             }
             _ => (),

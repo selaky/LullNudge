@@ -76,12 +76,15 @@ if ([IO.File]::Exists($oldExe)) {
     }
 }
 
-$version = 'unknown'
-$cargo = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'Cargo.toml')
-if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
-    $version = $Matches[1]
+$installedItem = Get-Item -LiteralPath $targetExe
+$version = $installedItem.VersionInfo.ProductVersion
+if ([string]::IsNullOrWhiteSpace($version)) {
+    $version = $installedItem.VersionInfo.FileVersion
 }
-$sizeKb = [Math]::Round((Get-Item -LiteralPath $targetExe).Length / 1KB, 1)
+if ([string]::IsNullOrWhiteSpace($version)) {
+    $version = 'unknown'
+}
+$sizeKb = [Math]::Round($installedItem.Length / 1KB, 1)
 Write-Host "Installed LullNudge v$version ($sizeKb KB) -> $targetExe"
 
 if (-not $NoLaunch) {

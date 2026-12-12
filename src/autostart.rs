@@ -97,11 +97,26 @@ impl Worker {
 
     fn send(&mut self, operation: Operation) {
         self.generation += 1;
-        self.requests.send((self.generation, operation)).unwrap();
+        if self.requests.send((self.generation, operation)).is_err() {
+            self.disconnected();
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.read_pending = false;
+        self.state = State::Unavailable;
     }
 
     pub fn poll(&mut self) -> Option<String> {
-        while let Ok(((generation, operation), result)) = self.completions.try_recv() {
+        loop {
+            let ((generation, operation), result) = match self.completions.try_recv() {
+                Ok(completion) => completion,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.disconnected();
+                    return None;
+                }
+            };
             if operation == Operation::Read {
                 self.read_pending = false;
             }
@@ -119,7 +134,6 @@ impl Worker {
                 }
             }
         }
-        None
     }
 }
 
@@ -348,16 +362,45 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_coalesce_and_old_reads_cannot_override_writes() {
+    fn disconnect_during_request_or_completion_leaves_no_pending_operation() {
+        for write in [false, true] {
+            for disconnect_before_send in [false, true] {
+                let (mut worker, incoming, outgoing) = worker_channels();
+                if disconnect_before_send {
+                    drop(incoming);
+                }
+                if write {
+                    worker.state = State::Ready(false);
+                    worker.toggle();
+                } else {
+                    worker.refresh();
+                }
+                if !disconnect_before_send {
+                    drop(outgoing);
+                    assert_eq!(worker.poll(), None);
+                }
+                assert_eq!(worker.state(), State::Unavailable);
+                assert!(!worker.read_pending);
+            }
+        }
+    }
+
+    fn worker_channels() -> (Worker, mpsc::Receiver<Request>, mpsc::Sender<Completion>) {
         let (requests, incoming) = mpsc::channel();
         let (outgoing, completions) = mpsc::channel();
-        let mut worker = Worker {
+        let worker = Worker {
             state: State::Loading,
             requests,
             completions,
             generation: 0,
             read_pending: false,
         };
+        (worker, incoming, outgoing)
+    }
+
+    #[test]
+    fn refreshes_coalesce_and_old_reads_cannot_override_writes() {
+        let (mut worker, incoming, outgoing) = worker_channels();
         worker.refresh();
         worker.refresh();
         let initial = incoming.try_recv().unwrap();

@@ -732,15 +732,18 @@ impl Animator {
         overlay_animating: bool,
         bedtime: BedtimeVisual,
     ) -> bool {
-        if hovered || overlay_animating {
+        let hover_target = if hovered { 1.0 } else { 0.0 };
+        if overlay_animating
+            || (self.presence != PresenceVisual::Away
+                && (self.hover_t - hover_target).abs() > 0.001)
+        {
             return true;
         }
         if self.presence != PresenceVisual::Present {
             return self.palette_t < 1.0
-                || self.hover_t > 0.001
                 || self.idle_nudge.is_some()
                 || self.shimmer.is_some()
-                || self.peek_inward > 0.05;
+                || (!hovered && self.peek_inward > 0.05);
         }
         if !matches!(bedtime, BedtimeVisual::None) {
             return true;
@@ -750,17 +753,17 @@ impl Animator {
         }
         self.last_tone == AWAY_TONE
             || self.palette_t < 1.0
-            || self.hover_t > 0.001
             || self.fuse_alpha > 0.005
-            || self.peek.is_some()
             || self.shimmer.is_some()
             || self.edge_flash.is_some()
             || !self.ripples.is_empty()
             || !self.embers.is_empty()
-            || self.base_inward > 0.05
-            || self.peek_inward > 0.05
-            || self.peek_along.abs() > 0.05
-            || self.patrol_current.abs() > 0.05
+            || (!hovered
+                && (self.peek.is_some()
+                    || self.base_inward > 0.05
+                    || self.peek_inward > 0.05
+                    || self.peek_along.abs() > 0.05
+                    || self.patrol_current.abs() > 0.05))
     }
 
     #[cfg(test)]
@@ -1176,7 +1179,8 @@ impl Animator {
         }
 
         // Edge patrol in Overdue3 (daytime only) — pauses obediently whenever cursor approaches!
-        if !dragging && !bedtime_takeover && phase == WorkPhase::Overdue3 {
+        let patrolling = phase == WorkPhase::Overdue3 && bedtime == BedtimeVisual::None;
+        if !dragging && patrolling {
             if !cursor_near && !hovered {
                 if self.patrol_t < 1.0 {
                     self.patrol_t = (self.patrol_t + dt / self.patrol_duration).min(1.0);
@@ -1210,11 +1214,16 @@ impl Animator {
                     }
                 }
             }
-        } else if !dragging && !hovered && self.patrol_current.abs() > 0.05 {
-            // Smoothly glide back to home anchor when leaving Overdue3
-            self.patrol_current *= (-dt * 5.0).exp();
-            if self.patrol_current.abs() <= 0.05 {
-                self.patrol_current = 0.0;
+        } else if !patrolling {
+            // Forget the old path, but glide home from the position actually on screen.
+            self.patrol_start = 0.0;
+            self.patrol_target = 0.0;
+            self.patrol_t = 1.0;
+            if !dragging && !hovered && self.patrol_current != 0.0 {
+                self.patrol_current *= (-dt * 5.0).exp();
+                if self.patrol_current.abs() <= 0.05 {
+                    self.patrol_current = 0.0;
+                }
             }
         }
 
@@ -1594,7 +1603,7 @@ impl Animator {
     fn advance_hover(&mut self, dt: f32, hovered: bool) {
         let target = if hovered { 1.0 } else { 0.0 };
         let speed = if hovered { 1.0 / 0.17 } else { 1.0 / 0.15 };
-        if (self.hover_t - target).abs() <= speed * dt {
+        if self.presence == PresenceVisual::Away || (self.hover_t - target).abs() <= speed * dt {
             self.hover_t = target;
         } else if self.hover_t < target {
             self.hover_t += speed * dt;
@@ -2303,7 +2312,7 @@ mod tests {
     fn overdue_stage3_escalates_and_pauses_patrol_on_cursor_near() {
         let mut anim = Animator::new();
         let mut max_inward = 0.0f32;
-        for _ in 0..80 {
+        for _ in 0..100 {
             let f = anim.step(
                 0.05,
                 3000,
@@ -2318,6 +2327,8 @@ mod tests {
         }
         assert!(max_inward > 15.0);
         assert!(!anim.embers().is_empty());
+        let moving = anim.patrol_current;
+        assert!(moving.abs() > 1.0 && anim.patrol_t < 1.0);
 
         let before = anim.step(
             0.05,
@@ -2339,7 +2350,92 @@ mod tests {
             -180.0,
             180.0,
         );
+        assert_eq!(anim.patrol_current, moving);
         assert!((after.capsule_along - before.capsule_along).abs() < 0.001);
+    }
+
+    #[test]
+    fn settled_hover_sleeps_and_away_hover_never_wakes_the_timer() {
+        let mut anim = Animator::new();
+        for hovered in [true, false] {
+            assert!(anim.needs_high_fps(10, hovered, false));
+            for _ in 0..10 {
+                anim.step(
+                    0.025,
+                    10,
+                    VisualCueLevel::Standard,
+                    hovered,
+                    hovered,
+                    false,
+                    0.0,
+                    0.0,
+                );
+            }
+            assert!(!anim.needs_high_fps(10, hovered, false));
+        }
+        anim.set_away(true);
+        for _ in 0..20 {
+            anim.step(
+                0.1,
+                10,
+                VisualCueLevel::Standard,
+                false,
+                false,
+                false,
+                0.0,
+                0.0,
+            );
+        }
+        assert!(!anim.needs_high_fps(10, true, false));
+        anim.step(
+            0.025,
+            10,
+            VisualCueLevel::Standard,
+            true,
+            true,
+            false,
+            0.0,
+            0.0,
+        );
+        assert!(!anim.needs_high_fps(10, false, false));
+    }
+
+    #[test]
+    fn overdue_patrol_does_not_resume_an_abandoned_path() {
+        for (worked, bedtime) in [
+            (300, BedtimeVisual::None),
+            (3000, BedtimeVisual::WindDown),
+            (3000, BedtimeVisual::LastCall { ratio: 0.5 }),
+        ] {
+            let mut anim = Animator::new();
+            let step = |anim: &mut Animator, worked, bedtime| {
+                anim.step_with_bedtime(
+                    0.05,
+                    worked,
+                    VisualCueLevel::Standard,
+                    false,
+                    false,
+                    false,
+                    -180.0,
+                    180.0,
+                    bedtime,
+                );
+            };
+            for _ in 0..100 {
+                step(&mut anim, 3000, BedtimeVisual::None);
+            }
+            let moving = anim.patrol_current;
+            assert!(moving.abs() > 1.0 && anim.patrol_t < 1.0);
+            step(&mut anim, worked, bedtime);
+            let returning = anim.patrol_current;
+            assert!(returning.abs() > 0.0 && returning.abs() < moving.abs());
+            assert_eq!(
+                (anim.patrol_start, anim.patrol_target, anim.patrol_t),
+                (0.0, 0.0, 1.0)
+            );
+            step(&mut anim, 3000, BedtimeVisual::None);
+            assert_eq!(anim.patrol_current, returning);
+        }
     }
 
     #[test]

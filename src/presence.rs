@@ -112,6 +112,7 @@ pub struct PresenceSignal {
     /// System uptime in milliseconds, including sleep.
     pub uptime_ms: u64,
     pub idle_secs: u64,
+    pub idle_unavailable: bool,
     pub session_locked: bool,
     pub display_off: bool,
     pub fullscreen_busy: bool,
@@ -224,11 +225,13 @@ pub struct PresenceTracker {
     config: PresenceConfig,
     focus: FocusConfig,
     state: State,
-    // Keep the active clock intact during suspicion so changing mode can undo the rollback.
+    // Keep the active clock intact so "stayed" or a mode change can undo the rollback.
     work_anchor_ticks: u64,
     work_base_ticks: u64,
     idle_floor_secs: u64,
     previous: Option<PresenceSignal>,
+    last_valid_idle_secs: Option<u64>,
+    rest_pending_sleep: bool,
 }
 
 impl PresenceTracker {
@@ -242,6 +245,8 @@ impl PresenceTracker {
             work_base_ticks: 0,
             idle_floor_secs: 0,
             previous: None,
+            last_valid_idle_secs: None,
+            rest_pending_sleep: false,
         }
     }
 
@@ -338,13 +343,21 @@ impl PresenceTracker {
     pub fn begin_rest(&mut self) {
         self.state = State::Resting;
         self.idle_floor_secs = 0;
+        self.rest_pending_sleep = false;
     }
 
     pub fn finish_rest(&mut self, signal: PresenceSignal) {
         self.idle_floor_secs = 0;
+        let pending_sleep = std::mem::take(&mut self.rest_pending_sleep);
         let (_, sleep_ticks) = signal.elapsed(self.previous.replace(signal));
-        if self.strong_signal(signal, sleep_ticks)
-            || (self.config.mode == AwayMode::Auto && signal.idle_secs >= POST_REST_IDLE_SECS)
+        if !signal.idle_unavailable {
+            self.last_valid_idle_secs = Some(signal.idle_secs);
+        }
+        let woke = sleep_ticks != 0 || pending_sleep;
+        if (self.config.mode != AwayMode::Off && (self.strong_signal(signal, sleep_ticks) || woke))
+            || (self.config.mode == AwayMode::Auto
+                && !signal.idle_unavailable
+                && signal.idle_secs >= POST_REST_IDLE_SECS)
         {
             self.state = State::WaitingAfterRest;
         } else {
@@ -388,11 +401,13 @@ impl PresenceTracker {
         let State::PendingReturn(prompt) = self.state else {
             return ReturnResolution::NoPendingReturn;
         };
-        let worked = prompt
-            .prior_work_ticks
-            .saturating_add(prompt.idle_ticks)
-            .saturating_add(now_ticks.saturating_sub(prompt.returned_at_ticks));
-        self.start_work(now_ticks, worked);
+        if now_ticks.saturating_sub(prompt.returned_at_ticks) >= PROMPT_TIMEOUT_TICKS {
+            return self.resolve_return_left(now_ticks);
+        }
+        // The OS idle span can predate startup or the last rest. Resume the original
+        // clock rather than adding the observed span back as work.
+        self.state = State::Active;
+        self.idle_floor_secs = 0;
         ReturnResolution::ConfirmedStayed
     }
 
@@ -406,22 +421,38 @@ impl PresenceTracker {
     /// Incorporates one sample and emits at most one event. Nudge indices are zero-based.
     pub fn update(&mut self, signal: PresenceSignal) -> Option<PresenceEvent> {
         let previous = self.previous.replace(signal);
-        if self.config.mode == AwayMode::Off || matches!(self.state, State::Resting) {
+        let prev_valid_idle = self.last_valid_idle_secs;
+        if !signal.idle_unavailable {
+            self.last_valid_idle_secs = Some(signal.idle_secs);
+        }
+        let (awake_ticks, sleep_ticks) = signal.elapsed(previous);
+        let input_resumed = !signal.idle_unavailable
+            && (signal.idle_secs < 5 || prev_valid_idle.is_some_and(|prev| signal.idle_secs < prev));
+        if matches!(self.state, State::Resting) {
+            if sleep_ticks != 0 {
+                self.rest_pending_sleep = true;
+            } else if input_resumed {
+                self.rest_pending_sleep = false;
+            }
+            return None;
+        }
+        if self.config.mode == AwayMode::Off {
             return None;
         }
 
-        let (awake_ticks, sleep_ticks) = signal.elapsed(previous);
         let elapsed_ticks = awake_ticks.saturating_add(sleep_ticks);
         let strong = self.strong_signal(signal, sleep_ticks);
-        let input_resumed =
-            signal.idle_secs < 5 || previous.is_some_and(|prev| signal.idle_secs < prev.idle_secs);
-        if signal.fullscreen_busy {
-            self.idle_floor_secs = signal.idle_secs;
-        } else if input_resumed || signal.idle_secs < self.idle_floor_secs {
-            self.idle_floor_secs = 0;
-        }
         let now = signal.now_ticks;
-        let effective_idle_secs = signal.idle_secs.saturating_sub(self.idle_floor_secs);
+        let effective_idle_secs = if signal.idle_unavailable {
+            0
+        } else {
+            if signal.fullscreen_busy {
+                self.idle_floor_secs = signal.idle_secs;
+            } else if input_resumed || signal.idle_secs < self.idle_floor_secs {
+                self.idle_floor_secs = 0;
+            }
+            signal.idle_secs.saturating_sub(self.idle_floor_secs)
+        };
         let effective_idle_ticks = effective_idle_secs.saturating_mul(TICKS_PER_SEC);
 
         match self.state {
@@ -507,6 +538,9 @@ impl PresenceTracker {
             }
             _ => {}
         }
+        if signal.fullscreen_busy || signal.idle_unavailable {
+            return None;
+        }
         self.maybe_nudge()
     }
 
@@ -561,16 +595,21 @@ impl PresenceTracker {
     }
 }
 
+#[allow(dead_code)] // Compatibility for callers that treat a failed sample as zero.
 pub fn idle_seconds() -> u64 {
+    idle_seconds_opt().unwrap_or_default()
+}
+
+pub fn idle_seconds_opt() -> Option<u64> {
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
     unsafe {
         if GetLastInputInfo(&mut info) == 0 {
-            return 0;
+            return None;
         }
-        u64::from(GetTickCount().wrapping_sub(info.dwTime)) / 1_000
+        Some(u64::from(GetTickCount().wrapping_sub(info.dwTime)) / 1_000)
     }
 }
 
@@ -666,7 +705,6 @@ pub unsafe fn parse_display_state_lparam(lparam: isize) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BONUS, WORK};
 
     fn sample(secs: u64, idle_secs: u64) -> PresenceSignal {
         PresenceSignal {
@@ -786,6 +824,116 @@ mod tests {
             PresenceState::SuspectedAway { idle_secs: 200, .. }
         ));
         assert_eq!(tracker.worked_secs(500 * TICKS_PER_SEC), 300);
+    }
+
+    #[test]
+    fn startup_idle_is_observed_but_only_time_since_startup_is_work() {
+        let mut tracker = PresenceTracker::new(
+            PresenceConfig::default(),
+            FocusConfig::default(),
+            3600 * TICKS_PER_SEC,
+        );
+        assert_eq!(
+            tracker.update(sample(3600, 1800)),
+            Some(PresenceEvent::IdleNudge {
+                idle_secs: 1800,
+                nudge_index: 1,
+            })
+        );
+        assert_eq!(
+            tracker.update(sample(3610, 0)),
+            Some(PresenceEvent::ReturnPromptOpened)
+        );
+        assert_eq!(
+            tracker
+                .pending_return(3610 * TICKS_PER_SEC)
+                .unwrap()
+                .idle_secs,
+            1810
+        );
+        assert_eq!(
+            tracker.resolve_return_stayed(3613 * TICKS_PER_SEC),
+            ReturnResolution::ConfirmedStayed
+        );
+        assert_eq!(tracker.worked_secs(3613 * TICKS_PER_SEC), 13);
+    }
+
+    #[test]
+    fn uninterrupted_idle_does_not_turn_a_short_rest_into_work() {
+        let mut tracker = tracker(AwayMode::Auto);
+        tracker.update(sample(300, 0));
+        tracker.begin_rest();
+        tracker.finish_rest(sample(320, 20));
+        tracker.update(sample(480, 180));
+        assert_eq!(
+            tracker.update(sample(490, 0)),
+            Some(PresenceEvent::ReturnPromptOpened)
+        );
+        assert_eq!(
+            tracker.resolve_return_stayed(492 * TICKS_PER_SEC),
+            ReturnResolution::ConfirmedStayed
+        );
+        assert_eq!(tracker.worked_secs(492 * TICKS_PER_SEC), 172);
+    }
+
+    #[test]
+    fn unavailable_idle_neither_starts_suspicion_nor_signals_a_return() {
+        let unavailable = |secs, idle_secs| PresenceSignal {
+            idle_unavailable: true,
+            ..sample(secs, idle_secs)
+        };
+        let mut tracker = tracker(AwayMode::Auto);
+        assert_eq!(tracker.update(unavailable(200, 1800)), None);
+        assert_eq!(tracker.state(), PresenceState::Active);
+        tracker.update(sample(210, 210));
+        assert_eq!(tracker.update(unavailable(600, 0)), None);
+        assert!(matches!(
+            tracker.state(),
+            PresenceState::SuspectedAway { idle_secs: 600, .. }
+        ));
+        tracker.update(PresenceSignal {
+            session_locked: true,
+            ..unavailable(601, 0)
+        });
+        assert_eq!(tracker.update(unavailable(602, 0)), None);
+        assert!(matches!(
+            tracker.state(),
+            PresenceState::ConfirmedAway { .. }
+        ));
+        assert_eq!(
+            tracker.update(sample(603, 0)),
+            Some(PresenceEvent::SilentReset {
+                away_secs: 603,
+                reset_cycle: true,
+            })
+        );
+
+        tracker.begin_rest();
+        tracker.finish_rest(unavailable(640, 640));
+        assert_eq!(tracker.state(), PresenceState::Active);
+        tracker.begin_rest();
+        tracker.finish_rest(sample(680, 40));
+        assert_eq!(tracker.update(unavailable(681, 0)), None);
+        assert_eq!(tracker.state(), PresenceState::WaitingAfterRest);
+    }
+
+    #[test]
+    fn entering_fullscreen_after_suspicion_suppresses_idle_nudges() {
+        let mut tracker = tracker(AwayMode::Auto);
+        tracker.update(sample(180, 180));
+        for secs in [600, 1200] {
+            assert_eq!(
+                tracker.update(PresenceSignal {
+                    fullscreen_busy: true,
+                    ..sample(secs, secs)
+                }),
+                None
+            );
+        }
+        assert!(matches!(
+            tracker.state(),
+            PresenceState::SuspectedAway { nudges_sent: 0, .. }
+        ));
     }
 
     #[test]
@@ -947,10 +1095,7 @@ mod tests {
 
     #[test]
     fn each_idle_nudge_fires_once_at_the_correct_threshold() {
-        for (prior_work, thresholds) in [
-            (WORK - BONUS - 1, IDLE_NUDGE_NORMAL_SECS),
-            (WORK - BONUS, IDLE_NUDGE_URGENT_SECS),
-        ] {
+        for (prior_work, thresholds) in [(1019, [600, 1200]), (1020, [300, 900])] {
             let mut tracker = tracker(AwayMode::Auto);
             tracker.update(sample(prior_work + 180, 180));
             for (nudge_index, idle_secs) in thresholds.into_iter().enumerate() {
@@ -1097,6 +1242,27 @@ mod tests {
     }
 
     #[test]
+    fn manual_resolution_at_or_after_the_deadline_always_counts_as_left() {
+        for delay in [30, 31] {
+            for stayed in [true, false] {
+                let (mut tracker, returned_at) = open_prompt(600);
+                let now = returned_at + delay * TICKS_PER_SEC;
+                let resolution = if stayed {
+                    tracker.resolve_return_stayed(now)
+                } else {
+                    tracker.resolve_return_left(now)
+                };
+                assert_eq!(
+                    resolution,
+                    ReturnResolution::ConfirmedLeft { reset_cycle: true }
+                );
+                assert_eq!(tracker.worked_secs(now), delay);
+                assert_eq!(tracker.state(), PresenceState::Active);
+            }
+        }
+    }
+
+    #[test]
     fn prompt_times_out_at_thirty_seconds_and_only_once() {
         for (idle_secs, reset_cycle) in [(599, false), (600, true)] {
             let (mut tracker, returned_at) = open_prompt(idle_secs);
@@ -1200,7 +1366,9 @@ mod tests {
     fn rest_finishing_on_wake_can_wait_even_in_lock_only_mode() {
         let mut tracker = tracker(AwayMode::LockOnly);
         tracker.begin_rest();
-        tracker.finish_rest(slept(30, 180, 60));
+        let wake = slept(30, 180, 60);
+        assert_eq!(tracker.update(wake), None);
+        tracker.finish_rest(wake);
         assert_eq!(tracker.state(), PresenceState::WaitingAfterRest);
         assert_eq!(tracker.update(slept(31, 180, 61)), None);
         assert_eq!(
@@ -1208,6 +1376,40 @@ mod tests {
             Some(PresenceEvent::StartedAfterRest)
         );
         assert_eq!(tracker.worked_secs(32 * TICKS_PER_SEC), 0);
+    }
+
+    #[test]
+    fn early_sleep_followed_by_activity_during_rest_does_not_freeze_next_work() {
+        let mut tracker = tracker(AwayMode::LockOnly);
+        tracker.begin_rest();
+        // Slept early during a 10-minute rest, then woke and moved the mouse, then sat still at the end.
+        assert_eq!(tracker.update(slept(60, 180, 60)), None);
+        assert_eq!(tracker.update(slept(120, 180, 0)), None);
+        assert_eq!(tracker.update(slept(600, 180, 60)), None);
+        tracker.finish_rest(slept(600, 180, 60));
+        assert_eq!(tracker.state(), PresenceState::Active);
+    }
+
+    #[test]
+    fn return_is_detected_even_after_an_intervening_unavailable_idle_sample() {
+        let mut tracker = tracker(AwayMode::Auto);
+        tracker.update(sample(600, 600));
+        assert!(matches!(
+            tracker.state(),
+            PresenceState::SuspectedAway { .. }
+        ));
+        assert_eq!(
+            tracker.update(PresenceSignal {
+                idle_unavailable: true,
+                ..sample(605, 0)
+            }),
+            None
+        );
+        // User moved the mouse 8 seconds ago (>= 5s, but < previous valid 600s).
+        assert_eq!(
+            tracker.update(sample(610, 8)),
+            Some(PresenceEvent::ReturnPromptOpened)
+        );
     }
 
     #[test]

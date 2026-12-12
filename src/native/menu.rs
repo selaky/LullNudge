@@ -1,14 +1,17 @@
-use super::{App, BLUR, CLOSE, gdi::Surface, now, report_error, show_update_error, ui, win};
+use super::{
+    App, BLUR, CLOSE, gdi::Surface, geometry::monitor_at, now, report_error, show_update_error, ui,
+    win,
+};
 use crate::{
     anim::Palette,
     bedtime::{BedtimeConfig, BedtimeSnapshot},
-    updater::{PollOutcome, State as UpdateState},
+    updater::{PollOutcome, State as UpdateState, Version},
 };
 use std::result::Result::Ok;
 use std::{collections::VecDeque, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::{Gdi::*, GdiPlus::*},
+    Graphics::GdiPlus::*,
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -49,6 +52,18 @@ pub(super) enum MenuAction {
     Update,
     Settings,
     Exit,
+}
+
+impl MenuAction {
+    fn press_key(self, state: &UpdateState) -> (Self, Option<Version>) {
+        let version = match (self, state) {
+            (Self::Update, UpdateState::Available(info) | UpdateState::UpdateFailed(info, _)) => {
+                Some(info.version)
+            }
+            _ => None,
+        };
+        (self, version)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -360,20 +375,10 @@ impl App {
         let mut rect = RECT::default();
         unsafe {
             win(GetWindowRect(self.menu, &mut rect));
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            win(GetMonitorInfoW(
-                MonitorFromPoint(
-                    POINT {
-                        x: rect.left,
-                        y: rect.top,
-                    },
-                    MONITOR_DEFAULTTONEAREST,
-                ),
-                &mut monitor,
-            ));
+            let (monitor, _) = monitor_at(POINT {
+                x: rect.left,
+                y: rect.top,
+            });
             let x = rect
                 .left
                 .min(monitor.rcWork.right - target_w)
@@ -415,14 +420,7 @@ impl App {
             self.scale,
         ));
         unsafe {
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            win(GetMonitorInfoW(
-                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            ));
+            let (monitor, _) = monitor_at(point);
             let surface = self.popup.as_ref().unwrap();
             point.x = point
                 .x
@@ -518,6 +516,7 @@ impl App {
                 Some(BackgroundError::Update(err)) => show_update_error(&err),
                 None => return true,
             }
+            self.sync_window_events();
         }
     }
 
@@ -597,7 +596,10 @@ impl App {
             CLOSE => self.hide_menu(),
             WM_LBUTTONDOWN if self.popup.is_some() => {
                 let width = self.popup.as_ref().unwrap().width as f32 / self.scale;
-                self.menu_pressed = self.menu_model.hit(width, x, y);
+                self.menu_pressed = self
+                    .menu_model
+                    .hit(width, x, y)
+                    .map(|action| action.press_key(self.updater.state()));
             }
             WM_LBUTTONUP if self.popup.is_some() => {
                 let width = self.popup.as_ref().unwrap().width as f32 / self.scale;
@@ -605,7 +607,7 @@ impl App {
                 if let Some(action) = self
                     .menu_model
                     .hit(width, x, y)
-                    .filter(|&a| pressed == Some(a))
+                    .filter(|&a| pressed == Some(a.press_key(self.updater.state())))
                 {
                     return self.activate_menu(action);
                 }
@@ -664,10 +666,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        bedtime::LocalClock,
-        updater::{ReleaseInfo, Version},
-    };
+    use crate::{bedtime::LocalClock, updater::ReleaseInfo};
 
     #[test]
     fn background_errors_wait_until_the_overlay_has_finished_fading() {
@@ -728,6 +727,48 @@ mod tests {
             sha256: None,
             checksum_url: None,
         })
+    }
+
+    #[test]
+    fn update_press_is_bound_to_the_offered_version() {
+        let mut state = available_update();
+        let pressed = MenuAction::Update.press_key(&state);
+        assert_eq!(pressed.1, Version::parse("1.2.0"));
+        let UpdateState::Available(info) = &mut state else {
+            unreachable!()
+        };
+        info.version.patch += 1;
+        assert_ne!(pressed, MenuAction::Update.press_key(&state));
+        assert_ne!(pressed, MenuAction::Update.press_key(&UpdateState::Idle));
+        assert_eq!(
+            MenuAction::Exit.press_key(&state),
+            MenuAction::Exit.press_key(&UpdateState::Idle)
+        );
+    }
+
+    #[test]
+    fn menu_release_ignores_update_row_when_offered_version_changed_mid_click() {
+        crate::native::tests::with_test_app(|app| {
+            app.menu_model = model_at(BedtimeConfig::default(), 0, 15, 0, &available_update());
+            let width = 180.0;
+            app.popup = Some(Surface::new(width as i32, 240, 1.0));
+            let update_row = app
+                .menu_model
+                .rows
+                .iter()
+                .find(|r| r.action == MenuAction::Update)
+                .unwrap();
+            let y = update_row.y + update_row.height * 0.5;
+            // Record a press bound to v1.2.0, while app.updater is Idle (changed state).
+            app.menu_pressed = Some((MenuAction::Update, Version::parse("1.2.0")));
+            let up = MSG {
+                message: WM_LBUTTONUP,
+                ..Default::default()
+            };
+            assert!(app.menu_event(&up, width * 0.5, y).unwrap());
+            // Popup stays open (did not activate update) because the release version no longer matches.
+            assert!(app.popup.is_some());
+        });
     }
 
     #[test]

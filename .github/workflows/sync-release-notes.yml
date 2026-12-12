@@ -40,10 +40,13 @@ jobs:
           }
           New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($tag in $tags) {
-            gh release view $tag *> $null
+            $viewOutput = (gh release view $tag 2>&1 | Out-String)
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "Skipping $tag (GitHub Release does not exist yet)."
-              continue
+              if ($viewOutput -match 'release not found|HTTP 404') {
+                Write-Host "Skipping $tag (GitHub Release does not exist yet)."
+                continue
+              }
+              throw "Failed to query GitHub Release for ${tag}: $viewOutput"
             }
             $notesFile = "dist/notes-$tag.md"
             & ./scripts/release-notes.ps1 -Tag $tag -OutFile $notesFile
@@ -53,3 +56,4 @@ jobs:
             }
             Write-Host "Updated GitHub Release notes for $tag."
           }
+          exit 0

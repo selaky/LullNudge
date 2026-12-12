@@ -390,6 +390,11 @@ pub(super) fn draw_stepper(
     }
 }
 
+pub(super) fn slider_track(rect: RectF) -> (f32, f32) {
+    const PAD: f32 = 7.0;
+    (rect.X + PAD, (rect.Width - PAD * 2.0).max(1.0))
+}
+
 pub(super) fn draw_slider(
     surface: &Surface,
     rect: RectF,
@@ -401,9 +406,7 @@ pub(super) fn draw_slider(
 ) {
     let r = ratio.clamp(0.0, 1.0);
     let track_h = 4.0;
-    let pad = 7.0;
-    let track_x = rect.X + pad;
-    let track_w = (rect.Width - pad * 2.0).max(1.0);
+    let (track_x, track_w) = slider_track(rect);
     let cy = rect.Y + rect.Height * 0.5;
     let track_y = cy - track_h * 0.5;
 

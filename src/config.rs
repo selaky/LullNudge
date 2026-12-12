@@ -5,12 +5,17 @@ use crate::{
     presence::{AwayMode, PresenceConfig},
 };
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{self, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+
+// Recovery belongs to the file, not the settings value (which can be reset to defaults).
+static NEEDS_BACKUP: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct AppConfig {
@@ -199,9 +204,14 @@ impl AppConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(_) => {
+                NEEDS_BACKUP.lock().unwrap().insert(path.to_owned());
+                Self::default()
+            }
+        }
     }
 
     fn parse(text: &str) -> Self {
@@ -245,14 +255,18 @@ impl AppConfig {
                             .parse()
                             .ok()
                             .and_then(VisualCueMode::from_u32)
-                            .unwrap_or_default(),
+                            .unwrap_or(cues.visual_cue_mode),
                     }
                 }
                 ("[cues]", "sound_enabled") => assign(&mut cues.sound_enabled, value),
                 ("[cues]", "sound_volume") => assign(&mut cues.sound_volume, value),
                 ("[bedtime]", "enabled") => assign(&mut bedtime.enabled, value),
                 ("[bedtime]", "minutes") => assign(&mut bedtime.minutes, value),
-                ("[bedtime]", "skipped_night") => bedtime.skipped_night = value.parse().ok(),
+                ("[bedtime]", "skipped_night") => {
+                    if let Ok(day) = value.parse() {
+                        bedtime.skipped_night = Some(day);
+                    }
+                }
                 ("[bedtime]", "veil_enabled") => assign(&mut bedtime.veil_enabled, value),
                 ("[bedtime]", "first_snooze_mins") => assign(&mut bedtime.first_snooze_mins, value),
                 ("[bedtime]", "repeat_snooze_mins") => {
@@ -267,7 +281,7 @@ impl AppConfig {
                             .parse()
                             .ok()
                             .and_then(AwayMode::from_u32)
-                            .unwrap_or_default(),
+                            .unwrap_or(presence.mode),
                     }
                 }
                 ("[presence]", "idle_pause_mins") => assign(&mut presence.idle_pause_mins, value),
@@ -381,7 +395,13 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_added_extension("tmp");
+    if NEEDS_BACKUP.lock().unwrap().contains(path) {
+        if path.try_exists()? {
+            fs::copy(path, path.with_added_extension("bak"))?;
+        }
+        NEEDS_BACKUP.lock().unwrap().remove(path);
+    }
+    let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::create(&tmp)?;
     let result = (|| {
         file.write_all(text.as_bytes())?;
@@ -498,6 +518,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_duplicates_keep_the_last_valid_setting() {
+        let cfg = AppConfig::parse(
+            "[cues]
+visual_cue_mode = enhanced
+visual_cue_mode = unknown
+[presence]
+mode = lock_only
+mode = 99
+[bedtime]
+skipped_night = 20310
+skipped_night = tomorrow",
+        );
+        assert_eq!(cfg.cues.visual_cue_mode, VisualCueMode::Enhanced);
+        assert_eq!(cfg.presence.mode, AwayMode::LockOnly);
+        assert_eq!(cfg.bedtime.skipped_night, Some(20310));
+    }
+
+    #[test]
     fn malformed_or_missing_keys_do_not_discard_valid_neighbors() {
         let cfg = AppConfig::parse(
             "\u{feff}[focus]\r\nwork_mins = 7 ; minutes
@@ -572,19 +610,74 @@ offset = 10001",
         );
     }
 
-    #[test]
-    fn save_replaces_existing_file_and_failed_replace_preserves_last_good_config() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn temp_config_dir(label: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "LullNudge-配置-{}-{}",
+            "LullNudge-配置-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unreadable_config_is_backed_up_once_before_replacement() {
+        let dir = temp_config_dir("recovery");
         let path = dir.join("config.ini");
-        let tmp = dir.join("config.ini.tmp");
+        let backup = dir.join("config.ini.bak");
+        let original = b"\xff\xfe[focus]\nwork_mins = 25";
+        fs::write(&path, original).unwrap();
+        let mut cfg = AppConfig::load_from_path(&path);
+        assert_eq!(cfg, AppConfig::default());
+        assert!(!backup.exists());
+        cfg.focus.work_mins = 37;
+        cfg.save_to_path(&path).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(AppConfig::load_from_path(&path).focus.work_mins, 37);
+        cfg.focus.work_mins = 42;
+        cfg.save_to_path(&path).unwrap();
+        assert_eq!(AppConfig::load_from_path(&path).focus.work_mins, 42);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sharing_violation_preserves_the_original_until_backup_can_succeed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_config_dir("sharing");
+        let path = dir.join("config.ini");
+        let backup = dir.join("config.ini.bak");
+        fs::write(&path, b"[focus]\nwork_mins = 45").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let cfg = AppConfig::load_from_path(&path);
+        assert_eq!(cfg.focus.work_mins, 20);
+        assert!(cfg.save_to_path(&path).is_err());
+        drop(lock);
+        cfg.save_to_path(&path).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"[focus]\nwork_mins = 45");
+        assert_eq!(AppConfig::load_from_path(&path).focus.work_mins, 20);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn save_replaces_existing_file_and_failed_replace_preserves_last_good_config() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_config_dir("replace");
+        let path = dir.join("config.ini");
+        let tmp = dir.join(format!("config.ini.{}.tmp", std::process::id()));
+        let other_tmp = dir.join("config.ini.tmp");
+        fs::write(&other_tmp, b"other writer").unwrap();
         assert_eq!(AppConfig::load_from_path(&path), AppConfig::default());
         AppConfig::default().save_to_path(&path).unwrap();
         let cfg = AppConfig {
@@ -618,6 +711,9 @@ offset = 10001",
         cfg.save_to_path(&path).unwrap();
         assert_eq!(AppConfig::load_from_path(&path), cfg);
         assert!(!tmp.exists());
+        assert_eq!(fs::read(&other_tmp).unwrap(), b"other writer");
+        assert!(!dir.join("config.ini.bak").exists());
+        fs::remove_file(other_tmp).unwrap();
 
         // A reader denying delete sharing forces MoveFileExW to fail.
         let reader = fs::OpenOptions::new()
@@ -629,8 +725,6 @@ offset = 10001",
         drop(reader);
         assert_eq!(AppConfig::load_from_path(&path), cfg);
         assert!(!tmp.exists());
-        fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert_eq!(AppConfig::load_from_path(&path), AppConfig::default());
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }

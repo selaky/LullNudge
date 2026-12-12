@@ -1,11 +1,17 @@
-use super::win;
 use crate::config::DockConfig;
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
 };
 use windows_sys::{
-    Win32::{Foundation::*, Graphics::Gdi::*, UI::HiDpi::*},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{
+            HiDpi::*,
+            WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+        },
+    },
     core::BOOL,
 };
 
@@ -118,6 +124,8 @@ impl Dock {
         } else {
             (short, long)
         };
+        let width = width.min(work.right - work.left);
+        let height = height.min(work.bottom - work.top);
         let along = |start, end, size| {
             start + (((end - start - size) as i64 * self.offset as i64 + 5000) / 10000) as i32
         };
@@ -176,17 +184,29 @@ pub(super) fn monitor_at(point: POINT) -> (MONITORINFO, f32) {
 
 fn monitor_info(point: POINT, fallback: MONITOR_FROM_FLAGS) -> (MONITORINFO, f32) {
     unsafe {
-        let monitor = MonitorFromPoint(point, fallback);
+        let mut monitor = MonitorFromPoint(point, fallback);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        win(GetMonitorInfoW(monitor, &mut info));
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            // The monitor can disappear between lookup and query.
+            monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                let primary = RECT {
+                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
+                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+                    ..Default::default()
+                };
+                info.rcMonitor = primary;
+                info.rcWork = primary;
+                return (info, 1.0);
+            }
+        }
         let (mut x, mut y) = (0, 0);
-        assert_eq!(
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y),
-            0
-        );
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) != 0 || x == 0 {
+            x = 96;
+        }
         (info, x as f32 / 96.0)
     }
 }
@@ -247,6 +267,35 @@ impl OverlayViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_dock_stays_within_the_work_area_on_every_edge() {
+        let work = RECT {
+            left: -120,
+            top: 30,
+            right: 0,
+            bottom: 110,
+        };
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let dock = Dock {
+                edge,
+                offset: 10000,
+                ..Dock::default()
+            };
+            let r = dock.rect(work, 2.0);
+            assert!(r.left >= work.left && r.top >= work.top);
+            assert!(r.right <= work.right && r.bottom <= work.bottom);
+            let size = (r.right - r.left, r.bottom - r.top);
+            assert_eq!(
+                size,
+                if edge.horizontal() {
+                    (120, 28)
+                } else {
+                    (28, 80)
+                }
+            );
+        }
+    }
 
     #[test]
     fn dock_preserves_negative_coordinates_and_repairs_invalid_fields_individually() {

@@ -23,6 +23,9 @@ jobs:
 
       - name: Read and verify version from Cargo.toml
         id: meta
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $cargo = Get-Content -Raw -Path Cargo.toml
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
@@ -30,8 +33,8 @@ jobs:
           }
           $version = $Matches[1]
           $expectedTag = "v$version"
-          if ("${{ github.ref }}".StartsWith('refs/tags/v')) {
-            $tag = "${{ github.ref_name }}"
+          if ($env:GITHUB_REF.StartsWith('refs/tags/v')) {
+            $tag = $env:GITHUB_REF_NAME
             if ($tag -ne $expectedTag) {
               throw "Tag '$tag' does not match Cargo.toml version '$expectedTag'."
             }
@@ -51,11 +54,13 @@ jobs:
         run: cargo build --release --locked
 
       - name: Prepare release artifacts
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = 'dist\LullNudge.exe'
           $shaFile = 'dist\LullNudge.exe.sha256'
-          $zipFile = "dist\LullNudge-${{ steps.meta.outputs.tag }}-windows-x64.zip"
+          $zipFile = "dist\LullNudge-$($env:RELEASE_TAG)-windows-x64.zip"
 
           Copy-Item -LiteralPath 'target\release\lull-nudge.exe' -Destination $exe -Force
 
@@ -84,18 +89,24 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $zipFile = "dist/LullNudge-$tag-windows-x64.zip"
           $notesFile = "dist/release-notes.md"
           & ./scripts/release-notes.ps1 -Tag $tag -OutFile $notesFile
 
-          gh release view $tag *> $null
+          $viewOutput = (gh release view $tag 2>&1 | Out-String)
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tag." }
             gh release edit $tag --notes-file $notesFile
-          } else {
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed for $tag." }
+          } elseif ($viewOutput -match 'release not found|HTTP 404') {
             gh release create $tag dist/LullNudge.exe dist/LullNudge.exe.sha256 $zipFile `
               --title "LullNudge $tag" `
               --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tag." }
+          } else {
+            throw "gh release view failed for ${tag}: $viewOutput"
           }

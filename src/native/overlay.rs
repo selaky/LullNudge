@@ -21,8 +21,21 @@ use std::{mem::size_of, ptr::null_mut, result::Result::Ok};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::GdiPlus::*,
+    System::SystemInformation::GetTickCount,
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+fn event_tick(msg_time_ms: u32, now_ticks: u64) -> u64 {
+    if msg_time_ms == 0 {
+        return now_ticks;
+    }
+    let lag_ms = unsafe { GetTickCount().wrapping_sub(msg_time_ms) };
+    if lag_ms <= i32::MAX as u32 {
+        now_ticks.saturating_sub(u64::from(lag_ms) * 10_000)
+    } else {
+        now_ticks
+    }
+}
 
 const HOLD_CONFIRM_TICKS: u64 = (HOLD_CONFIRM_SECS * 10_000_000.0) as u64;
 const HOLD_PROGRESS_STEPS: f32 = 1000.0;
@@ -275,9 +288,13 @@ impl App {
             if self.veil_surface.is_some() {
                 self.rebuild_veil_surface();
                 if self.veil_shown {
-                    let a = self.veil_presented_alpha.max(1);
                     if let Some(surface) = self.veil_surface.as_ref() {
-                        surface.present_alpha(self.veil, self.desktop.left, self.desktop.top, a);
+                        surface.present_alpha(
+                            self.veil,
+                            self.desktop.left,
+                            self.desktop.top,
+                            self.veil_presented_alpha,
+                        );
                     }
                 }
             }
@@ -373,7 +390,6 @@ impl App {
             ));
         }
         self.veil_surface = Some(surface);
-        self.veil_presented_alpha = 0;
     }
 
     fn set_veil_visible(&mut self, show: bool) {
@@ -602,6 +618,7 @@ impl App {
 
     pub(super) fn begin_rest(&mut self) {
         let tick_now = now();
+        self.settle_return_for_bedtime(tick_now);
         let rest = self
             .session
             .rest_with_config(self.worked(), self.config.focus);
@@ -649,17 +666,18 @@ impl App {
         self.update_timer_cadence();
     }
 
-    pub(super) fn try_begin_bedtime_curtain(&mut self, tick_now: u64, play_sound: bool) -> bool {
-        if self.overlay_active()
-            || self.presence.is_away()
-            || !bedtime_curtain_due(
-                self.bedtime.phase,
-                self.bedtime_snooze_until,
-                self.curtain.shutdown_grace_until,
-                tick_now,
-            )
-        {
-            return false;
+    pub(super) fn bedtime_curtain_due(&self, tick_now: u64) -> bool {
+        bedtime_curtain_due(
+            self.bedtime.phase,
+            self.bedtime_snooze_until,
+            self.curtain.shutdown_grace_until,
+            tick_now,
+        )
+    }
+
+    pub(super) fn try_begin_bedtime_curtain(&mut self, tick_now: u64, play_sound: bool) {
+        if self.overlay_active() || self.presence.is_away() || !self.bedtime_curtain_due(tick_now) {
+            return;
         }
         self.settle_return_for_bedtime(tick_now);
         self.hide_menu();
@@ -687,7 +705,6 @@ impl App {
             self.sound.play(SoundCue::BedtimeCurtain);
         }
         self.update_timer_cadence();
-        true
     }
 
     fn close_bedtime_curtain(&mut self) {
@@ -717,6 +734,17 @@ impl App {
     }
 
     fn commit_bedtime_shutdown(&mut self, tick_now: u64) {
+        self.sync_window_events();
+        if self.session_locked
+            || self.display_off
+            || self.curtain.shutdown_countdown_started.is_none()
+            || unsafe { GetForegroundWindow() != self.overlay || GetFocus() != self.overlay }
+        {
+            self.cancel_shutdown_countdown();
+            self.draw_bedtime_curtain(tick_now);
+            self.update_timer_cadence();
+            return;
+        }
         // Hide the topmost curtain and suppress the nightfall veil/background dialogs for a
         // short grace period so Windows's "apps preventing shutdown" prompt and unsaved dialogs
         // are never covered or interrupted.
@@ -732,6 +760,7 @@ impl App {
                 self.render_work_frame(0.0);
                 self.update_timer_cadence();
                 show_shutdown_error(&err);
+                self.sync_window_events();
                 let after_dialog = now();
                 self.update_bedtime(after_dialog, false);
                 self.try_begin_bedtime_curtain(after_dialog, false);
@@ -1225,7 +1254,7 @@ impl App {
         self.release_overlay_capture();
     }
 
-    fn cancel_shutdown_countdown(&mut self) {
+    pub(super) fn cancel_shutdown_countdown(&mut self) {
         self.curtain.shutdown_countdown_started = None;
         self.curtain.shutdown_pressed = false;
     }
@@ -1298,6 +1327,9 @@ impl App {
             }
             WM_LBUTTONDOWN if self.curtain.active && self.snooze_hit(message.pt) => {
                 let tick = now();
+                if !curtain_interact_ready(self.curtain.opened_at, tick) {
+                    return;
+                }
                 let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
                     || self.curtain.shutdown_pressed;
                 self.cancel_shutdown_countdown();
@@ -1331,6 +1363,13 @@ impl App {
                     }
                 }
                 if self.curtain.snooze_hold_mouse {
+                    let release_tick = event_tick(message.time, tick);
+                    if snooze_confirmed(self.curtain.snooze_hold_started, release_tick)
+                        && self.snooze_hit(message.pt)
+                    {
+                        self.commit_bedtime_snooze();
+                        return;
+                    }
                     self.cancel_snooze_hold();
                     changed = true;
                 }
@@ -1339,22 +1378,13 @@ impl App {
                     self.draw_bedtime_curtain(tick);
                 }
             }
-            BLUR if self.curtain.active => {
+            WM_CLOSE | CLOSE | BLUR | CANCEL_DRAG if self.curtain.active => {
                 let had_shutdown = self.curtain.shutdown_countdown_started.is_some()
                     || self.curtain.shutdown_pressed;
                 self.cancel_snooze_hold();
                 self.cancel_shutdown_countdown();
                 self.update_timer_cadence();
                 if had_shutdown {
-                    self.draw_bedtime_curtain(now());
-                }
-            }
-            CANCEL_DRAG if self.curtain.active => {
-                let was_pressed = self.curtain.shutdown_pressed;
-                self.cancel_snooze_hold();
-                self.curtain.shutdown_pressed = false;
-                self.update_timer_cadence();
-                if was_pressed {
                     self.draw_bedtime_curtain(now());
                 }
             }
@@ -1438,8 +1468,13 @@ impl App {
                     && message.wParam as u16 == VK_SPACE
                     && !self.curtain.snooze_hold_mouse =>
             {
-                self.cancel_snooze_hold();
-                self.update_timer_cadence();
+                let release_tick = event_tick(message.time, now());
+                if snooze_confirmed(self.curtain.snooze_hold_started, release_tick) {
+                    self.commit_bedtime_snooze();
+                } else {
+                    self.cancel_snooze_hold();
+                    self.update_timer_cadence();
+                }
             }
             _ => (),
         }
@@ -1450,6 +1485,161 @@ impl App {
 mod tests {
     use super::*;
     use crate::bedtime::BedtimeConfig;
+    use crate::native::tests::{send_display_state, take_posted, with_test_app};
+    use windows_sys::Win32::System::SystemServices::{PowerMonitorOff, PowerMonitorOn};
+
+    fn with_curtain(test: impl FnOnce(&mut App)) {
+        with_test_app(|app| {
+            let desktop = RECT {
+                right: 800,
+                bottom: 600,
+                ..Default::default()
+            };
+            app.shade = Some(Overlay {
+                surface: Surface::new(800, 600, 1.0),
+                viewport: OverlayViewport::new(desktop, desktop, 1.0),
+                frame: OverlayFrameCache::default(),
+            });
+            app.overlay_alpha = 1.0;
+            app.bedtime.phase = BedtimePhase::PastBedtime { overdue_secs: 60 };
+            app.curtain.active = true;
+            test(app);
+        });
+    }
+
+    #[test]
+    fn alt_f4_capture_loss_and_blur_disarm_without_dismissing_the_curtain() {
+        with_curtain(|app| {
+            for (input, posted) in [
+                (WM_CLOSE, CLOSE),
+                (WM_CANCELMODE, CANCEL_DRAG),
+                (WM_KILLFOCUS, BLUR),
+            ] {
+                for pressed in [false, true] {
+                    app.curtain.shutdown_pressed = pressed;
+                    app.curtain.shutdown_countdown_started = (!pressed).then(now);
+                    unsafe {
+                        SendMessageW(app.overlay, input, 0, 0);
+                    }
+                    app.overlay_event(&take_posted(app.overlay, posted));
+                    assert!(app.curtain.active);
+                    assert!(!app.curtain.shutdown_pressed);
+                    assert_eq!(app.curtain.shutdown_countdown_started, None);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lock_and_display_off_disarm_even_if_the_display_recovers_before_sync() {
+        with_curtain(|app| {
+            app.curtain.shutdown_countdown_started = Some(now());
+            unsafe {
+                SendMessageW(
+                    app.monitor,
+                    WM_WTSSESSION_CHANGE,
+                    WTS_SESSION_LOCK as usize,
+                    0,
+                );
+            }
+            app.sync_window_events();
+            assert!(app.session_locked && app.curtain.active);
+            assert_eq!(app.curtain.shutdown_countdown_started, None);
+            unsafe {
+                SendMessageW(
+                    app.monitor,
+                    WM_WTSSESSION_CHANGE,
+                    WTS_SESSION_UNLOCK as usize,
+                    0,
+                );
+            }
+            app.sync_window_events();
+            for recovered in [false, true] {
+                app.curtain.shutdown_countdown_started = Some(now());
+                send_display_state(app.monitor, PowerMonitorOff);
+                if recovered {
+                    send_display_state(app.monitor, PowerMonitorOn);
+                }
+                app.sync_window_events();
+                assert_eq!(app.display_off, !recovered);
+                assert_eq!(app.curtain.shutdown_countdown_started, None);
+                assert!(app.curtain.active);
+                send_display_state(app.monitor, PowerMonitorOn);
+                app.sync_window_events();
+            }
+        });
+    }
+
+    #[test]
+    fn releasing_mouse_or_space_just_after_threshold_commits_before_next_tick() {
+        for mouse in [true, false] {
+            with_curtain(|app| {
+                let mut release = MSG {
+                    message: if mouse { WM_LBUTTONUP } else { WM_KEYUP },
+                    pt: POINT { x: 500, y: 470 },
+                    ..Default::default()
+                };
+                if mouse {
+                    assert!(app.snooze_hit(release.pt));
+                    app.curtain.opened_at = now();
+                    app.overlay_event(&MSG {
+                        message: WM_LBUTTONDOWN,
+                        pt: release.pt,
+                        ..Default::default()
+                    });
+                    assert!(app.curtain.snooze_hold_started.is_none());
+                    // Past the open guard, mouse press starts a real hold.
+                    app.curtain.opened_at = now() - CURTAIN_INTERACT_GUARD_TICKS - 1;
+                    app.overlay_event(&MSG {
+                        message: WM_LBUTTONDOWN,
+                        pt: release.pt,
+                        ..Default::default()
+                    });
+                    assert!(app.curtain.snooze_hold_started.is_some());
+                    assert!(app.curtain.snooze_hold_mouse);
+                    app.cancel_snooze_hold();
+                } else {
+                    release.wParam = VK_SPACE as usize;
+                }
+                // A physically short 1.4s release delayed 200ms in the queue must not commit.
+                let stalled_time = unsafe { GetTickCount().wrapping_sub(200) };
+                if stalled_time != 0 {
+                    app.curtain.snooze_hold_mouse = mouse;
+                    app.curtain.snooze_hold_started =
+                        Some(now().saturating_sub(HOLD_CONFIRM_TICKS + 1_000_000));
+                    app.overlay_event(&MSG {
+                        time: stalled_time,
+                        ..release
+                    });
+                    assert!(app.curtain.active);
+                    assert!(app.bedtime_snooze_until.is_none());
+                }
+                for elapsed in [0, HOLD_CONFIRM_TICKS + 1] {
+                    app.curtain.snooze_hold_mouse = mouse;
+                    app.curtain.snooze_hold_started = Some(now() - elapsed);
+                    app.overlay_event(&release);
+                    assert_eq!(app.curtain.active, elapsed == 0);
+                    assert!(app.curtain.snooze_hold_started.is_none());
+                    assert_eq!(app.bedtime_snooze_until.is_some(), elapsed != 0);
+                }
+                assert_eq!(app.bedtime_snooze_count, 1);
+            });
+        }
+    }
+
+    #[test]
+    fn commit_bedtime_shutdown_refuses_without_overlay_focus_or_when_locked() {
+        with_curtain(|app| {
+            let tick = now();
+            app.curtain.shutdown_countdown_started =
+                Some(tick.saturating_sub(SHUTDOWN_COUNTDOWN_TICKS + 1));
+            // Test window is not foreground/focused, so commit must disarm instead of shutting down.
+            app.commit_bedtime_shutdown(tick);
+            assert!(app.curtain.active);
+            assert!(app.curtain.shutdown_countdown_started.is_none());
+            assert!(app.curtain.shutdown_grace_until.is_none());
+        });
+    }
 
     #[test]
     fn curtain_cache_draws_once_and_only_presents_changes() {

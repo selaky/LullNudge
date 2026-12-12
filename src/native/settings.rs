@@ -4,7 +4,6 @@ use super::{
     geometry::{Edge, monitor_at},
     now,
     ui::{self, ButtonStyle, TabIcon},
-    win,
 };
 use crate::{
     anim::{Palette, Rgb, ease_out_cubic},
@@ -13,13 +12,10 @@ use crate::{
     bedtime::{BedtimeSnapshot, LAST_CALL_SECS, STEP_MINUTES, WINDDOWN_SECS},
     config::{AppConfig, FocusConfig, FocusPreset},
     presence::AwayMode,
-    updater::{CURRENT_VERSION, State as UpdateState},
+    updater::{CURRENT_VERSION, State as UpdateState, Version},
 };
 use std::{
-    mem::size_of,
-    os::windows::process::CommandExt,
-    process::Command,
-    ptr::null_mut,
+    mem::size_of, os::windows::process::CommandExt, process::Command, ptr::null_mut,
     result::Result::Ok,
 };
 use windows_sys::Win32::{
@@ -50,6 +46,7 @@ const NAV_TOP: f32 = PAD + HEADER_H + 8.0;
 const HOLD_INITIAL_TICKS: u64 = 3_800_000;
 const HOLD_REPEAT_TICKS: u64 = 950_000;
 const RESET_CONFIRM_TICKS: u64 = 30_000_000;
+const SCROLL_LOCK_TICKS: u64 = 3_500_000;
 const WHEEL_NOTCH: i32 = 120;
 
 const QUICK_BEDTIMES: [u32; 5] = [22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0, 30];
@@ -162,16 +159,10 @@ enum Target {
     AutostartToggle,
     AutostartRetry,
     ResetPosition,
-    UpdateAction,
+    UpdateCheck,
+    UpdateInstall(Version),
     OpenConfigDir,
     ResetDefaults,
-}
-
-#[derive(Clone, Copy)]
-struct HitRegion {
-    rect: RectF,
-    target: Target,
-    scrollable: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -198,16 +189,15 @@ pub(super) struct SettingsState {
     nav_y: f32,
     scroll_y: f32,
     scroll_target: f32,
-    content_height: f32,
+    page: PageLayout,
     hovered: Option<Target>,
     pressed: Option<Target>,
     window_drag: Option<WindowDrag>,
-    slider_dragging: bool,
-    slider_rect: RectF,
     draft_volume: Option<u8>,
     hold: Option<StepperHold>,
     wheel_accum: i32,
     wheel_target: Option<Target>,
+    page_wheel: Option<(i32, i32, u64)>,
     reset_confirm_until: Option<u64>,
     last_bedtime_evening: (bool, bool),
     pub(super) last_activity: Option<u64>,
@@ -237,16 +227,15 @@ impl Default for SettingsState {
             nav_y: NAV_TOP,
             scroll_y: 0.0,
             scroll_target: 0.0,
-            content_height: 0.0,
+            page: PageLayout::default(),
             hovered: None,
             pressed: None,
             window_drag: None,
-            slider_dragging: false,
-            slider_rect: RectF::default(),
             draft_volume: None,
             hold: None,
             wheel_accum: 0,
             wheel_target: None,
+            page_wheel: None,
             reset_confirm_until: None,
             last_bedtime_evening: (false, false),
             last_activity: None,
@@ -265,14 +254,21 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
-    pub(super) fn is_animating(&self, tick_now: u64, config: AppConfig, autostart: StartupState) -> bool {
+    pub(super) fn is_animating(
+        &self,
+        tick_now: u64,
+        config: AppConfig,
+        autostart: StartupState,
+    ) -> bool {
         if !self.shown {
             return false;
         }
         if self.open_alpha < 0.999
             || self.hold.is_some()
-            || self.slider_dragging
-            || self.reset_confirm_until.is_some_and(|until| tick_now < until)
+            || self.draft_volume.is_some()
+            || self
+                .reset_confirm_until
+                .is_some_and(|until| tick_now < until)
         {
             return true;
         }
@@ -280,13 +276,25 @@ impl SettingsState {
         let targets = [
             (self.nav_y, target_nav),
             (self.scroll_y, self.scroll_target),
-            (self.anim_visual_seg, visual_mode_index(config.cues.visual_cue_mode) as f32),
-            (self.anim_away_seg, away_mode_index(config.presence.mode) as f32),
+            (
+                self.anim_visual_seg,
+                visual_mode_index(config.cues.visual_cue_mode) as f32,
+            ),
+            (
+                self.anim_away_seg,
+                away_mode_index(config.presence.mode) as f32,
+            ),
             (self.anim_sound_toggle, bool_f32(config.cues.sound_enabled)),
             (self.anim_bedtime_toggle, bool_f32(config.bedtime.enabled)),
             (self.anim_veil_toggle, bool_f32(config.bedtime.veil_enabled)),
-            (self.anim_idle_nudge_toggle, bool_f32(config.presence.idle_nudge_enabled)),
-            (self.anim_autostart_toggle, bool_f32(matches!(autostart, StartupState::Ready(true)))),
+            (
+                self.anim_idle_nudge_toggle,
+                bool_f32(config.presence.idle_nudge_enabled),
+            ),
+            (
+                self.anim_autostart_toggle,
+                bool_f32(matches!(autostart, StartupState::Ready(true))),
+            ),
         ];
         targets.into_iter().any(|(a, b)| (a - b).abs() > 0.004)
     }
@@ -353,7 +361,7 @@ impl SettingsState {
     }
 
     fn max_scroll(&self) -> f32 {
-        (self.content_height - self.viewport_h()).max(0.0)
+        (self.page.height - self.viewport_h()).max(0.0)
     }
 
     fn clamp_scroll(&mut self) {
@@ -532,28 +540,6 @@ fn row_divider(surface: &Surface, x: f32, y: f32) {
     surface.rect(x + 14.0, y, CARD_W - 28.0, 1.0, ui::DIVIDER);
 }
 
-fn push_stepper_hits(hits: &mut Vec<HitRegion>, rect: RectF, id: StepperId, disabled: bool) {
-    if disabled {
-        return;
-    }
-    let (left, _, right) = ui::stepper_rects(rect);
-    hits.push(HitRegion {
-        rect: left,
-        target: Target::Stepper(id, -1),
-        scrollable: true,
-    });
-    hits.push(HitRegion {
-        rect: right,
-        target: Target::Stepper(id, 1),
-        scrollable: true,
-    });
-    hits.push(HitRegion {
-        rect,
-        target: Target::StepperBody(id),
-        scrollable: true,
-    });
-}
-
 impl App {
     pub(super) fn show_settings(&mut self) {
         self.autostart.refresh();
@@ -572,22 +558,22 @@ impl App {
             return;
         }
 
-        let (anchor, initial_scale, initial_win_h) =
-            if let Some(pos) = self.settings_state.position {
-                let (info, scale) = monitor_at(self.settings_state.physical_center(pos));
-                let win_h = fitted_win_height(info.rcWork.bottom - info.rcWork.top, scale);
-                (pos, scale, win_h)
-            } else {
-                let (info, scale) = monitor_at(self.dock.anchor);
-                let win_h = fitted_win_height(info.rcWork.bottom - info.rcWork.top, scale);
-                let w = ((WIN_W + PAD * 2.0) * scale).round() as i32;
-                let h = ((win_h + PAD * 2.0) * scale).round() as i32;
-                let pos = POINT {
-                    x: info.rcWork.left + (info.rcWork.right - info.rcWork.left - w) / 2,
-                    y: info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - h) / 2,
-                };
-                (pos, scale, win_h)
+        let (anchor, initial_scale, initial_win_h) = if let Some(pos) = self.settings_state.position
+        {
+            let (info, scale) = monitor_at(self.settings_state.physical_center(pos));
+            let win_h = fitted_win_height(info.rcWork.bottom - info.rcWork.top, scale);
+            (pos, scale, win_h)
+        } else {
+            let (info, scale) = monitor_at(self.dock.anchor);
+            let win_h = fitted_win_height(info.rcWork.bottom - info.rcWork.top, scale);
+            let w = ((WIN_W + PAD * 2.0) * scale).round() as i32;
+            let h = ((win_h + PAD * 2.0) * scale).round() as i32;
+            let pos = POINT {
+                x: info.rcWork.left + (info.rcWork.right - info.rcWork.left - w) / 2,
+                y: info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - h) / 2,
             };
+            (pos, scale, win_h)
+        };
         let (info, scale) = monitor_at(POINT {
             x: anchor.x + (((WIN_W + PAD * 2.0) * initial_scale * 0.5).round() as i32),
             y: anchor.y + (((initial_win_h + PAD * 2.0) * initial_scale * 0.5).round() as i32),
@@ -613,13 +599,8 @@ impl App {
         self.settings_state.scroll_y = 0.0;
         self.settings_state.scroll_target = 0.0;
         self.settings_state.hovered = None;
-        self.settings_state.pressed = None;
-        self.settings_state.window_drag = None;
-        self.settings_state.slider_dragging = false;
-        self.settings_state.draft_volume = None;
-        self.settings_state.hold = None;
-        self.settings_state.wheel_accum = 0;
-        self.settings_state.wheel_target = None;
+        self.settings_state.clear_press();
+        self.settings_state.reset_wheel();
         self.settings_state.reset_confirm_until = None;
         self.settings_state.last_bedtime_evening =
             (self.bedtime.in_evening_window, self.bedtime.skipped_tonight);
@@ -641,8 +622,8 @@ impl App {
         if !self.settings_state.shown {
             return;
         }
-        self.cancel_settings_interaction();
         self.settings_state.shown = false;
+        self.cancel_settings_interaction();
         self.settings_state.open_alpha = 0.0;
         self.settings_state.surface = None;
         self.settings_state.last_activity = None;
@@ -654,21 +635,16 @@ impl App {
     }
 
     pub(super) fn cancel_settings_interaction(&mut self) {
-        let had_drag = self.settings_state.window_drag.take().is_some();
-        let had_slider = self.settings_state.slider_dragging;
-        self.settings_state.slider_dragging = false;
-        self.settings_state.hold = None;
-        self.settings_state.pressed = None;
-        unsafe {
-            if GetCapture() == self.settings {
-                ReleaseCapture();
-            }
-        }
-        if had_slider {
-            self.commit_draft_volume();
-        }
+        let had_drag = self.settings_state.window_drag.is_some();
+        let captured = self.settings_state.capturing();
+        let draft = self.settings_state.draft_volume;
+        self.settings_state.clear_press();
+        self.sync_settings_capture(captured);
+        self.sync_settings_preview(draft);
         if had_drag {
             self.layout_settings();
+        } else if draft.is_some() && self.settings_state.shown {
+            self.draw_settings(now());
         }
     }
 
@@ -725,22 +701,31 @@ impl App {
             needs_redraw = true;
         }
 
-        if let Some(mut hold) = self.settings_state.hold {
-            if tick_now >= hold.next_tick {
-                self.step_setting(hold.id, hold.dir, false);
-                hold.next_tick = tick_now + HOLD_REPEAT_TICKS;
-                self.settings_state.hold = Some(hold);
-                self.settings_state.last_activity = Some(tick_now);
-                needs_redraw = true;
-            }
-        }
-
         if self.settings_is_animating(tick_now) {
             self.settings_state
                 .advance_animations(dt, self.config, self.autostart.state());
             needs_redraw = true;
         }
 
+        if self.settings_state.hold.is_some() {
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) } == 0 {
+                self.cancel_settings_interaction();
+            } else {
+                match self.settings_state.repeat(self.config, tick_now, point) {
+                    SettingsAction::Save(next) => {
+                        self.save_settings_edit(next, tick_now);
+                        return;
+                    }
+                    SettingsAction::Redraw => {
+                        self.sync_settings_capture(true);
+                        self.set_settings_cursor();
+                        self.update_timer_cadence();
+                    }
+                    _ => {}
+                }
+            }
+        }
         if needs_redraw {
             self.draw_settings(tick_now);
         }
@@ -771,477 +756,42 @@ struct SettingsPaintCtx<'a> {
     tick_now: u64,
 }
 
-impl SettingsPaintCtx<'_> {
-    fn settings_hit_regions(&self) -> (Vec<HitRegion>, f32, RectF) {
-        let mut hits = Vec::with_capacity(28);
-        hits.push(HitRegion {
-            rect: close_button_rect(),
-            target: Target::Close,
-            scrollable: false,
-        });
-        for tab in SettingsTab::ALL {
-            hits.push(HitRegion {
-                rect: tab.nav_rect(),
-                target: Target::Tab(tab),
-                scrollable: false,
-            });
+impl SettingsState {
+    fn hit_at(&self, x: f32, y: f32) -> Option<Target> {
+        if ui::rect_contains(close_button_rect(), x, y) {
+            return Some(Target::Close);
         }
-
-        let x = CONTENT_X + INNER_PAD;
-        let mut y = CONTENT_Y + 4.0;
-        let mut slider_rect = RectF::default();
-
-        match self.settings_state.tab {
-            SettingsTab::Focus => {
-                // Timeline card
-                y += 76.0 + 14.0;
-                // Section: 节奏
-                y += 22.0;
-                let card1_y = y;
-                // Row 0: Presets
-                let chip_y = card1_y + 9.0;
-                let chip_h = 26.0;
-                let chip_gap = 6.0;
-                let chips_x = x + 98.0;
-                let chips_w = CARD_W - 114.0;
-                let chip_w = (chips_w - chip_gap * 3.0) / 4.0;
-                for (i, preset) in FocusPreset::ALL.into_iter().enumerate() {
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: chips_x + i as f32 * (chip_w + chip_gap),
-                            Y: chip_y,
-                            Width: chip_w,
-                            Height: chip_h,
-                        },
-                        target: Target::Preset(preset),
-                        scrollable: true,
-                    });
-                }
-                // Row 1: Work mins
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card1_y + ROW_H),
-                    StepperId::WorkMins,
-                    false,
-                );
-                // Row 2: Bonus mins
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card1_y + ROW_H * 2.0),
-                    StepperId::BonusMins,
-                    false,
-                );
-                y = card1_y + ROW_H * 3.0 + 14.0;
-
-                // Section: 休息
-                y += 22.0;
-                let card2_y = y;
-                for (row_idx, id) in [
-                    (0, StepperId::ShortRestSecs),
-                    (1, StepperId::LongRestMins),
-                    (2, StepperId::LongRestInterval),
-                ] {
-                    push_stepper_hits(
-                        &mut hits,
-                        stepper_rect(x, card2_y + ROW_H * row_idx as f32),
-                        id,
-                        false,
-                    );
-                }
-                y = card2_y + ROW_H * 3.0 + 16.0;
-            }
-            SettingsTab::Cues => {
-                // Section: 视觉
-                y += 22.0;
-                let card1_y = y;
-                let seg_rect = RectF {
-                    X: x + CARD_W - 216.0,
-                    Y: card1_y + 7.0,
-                    Width: 200.0,
-                    Height: 30.0,
-                };
-                for (i, cell) in ui::segmented_rects::<3>(seg_rect).into_iter().enumerate() {
-                    hits.push(HitRegion {
-                        rect: cell,
-                        target: Target::VisualCue(i),
-                        scrollable: true,
-                    });
-                }
-                let auto_extra = if self.config.cues.visual_cue_mode == VisualCueMode::Auto {
-                    22.0
-                } else {
-                    0.0
-                };
-                let preview_row_y = card1_y + ROW_H + auto_extra;
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 106.0,
-                        Y: preview_row_y + 8.0,
-                        Width: 90.0,
-                        Height: 28.0,
-                    },
-                    target: Target::PreviewVisual,
-                    scrollable: true,
-                });
-                y = preview_row_y + ROW_H + 14.0;
-
-                // Section: 提示音
-                y += 22.0;
-                let card2_y = y;
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 16.0 - ui::TOGGLE_W - 6.0,
-                        Y: card2_y + 6.0,
-                        Width: ui::TOGGLE_W + 12.0,
-                        Height: ROW_H - 12.0,
-                    },
-                    target: Target::SoundToggle,
-                    scrollable: true,
-                });
-                let sound_on = self.config.cues.sound_enabled;
-                slider_rect = RectF {
-                    X: x + CARD_W - 214.0,
-                    Y: card2_y + ROW_H + 8.0,
-                    Width: 150.0,
-                    Height: 28.0,
-                };
-                if sound_on {
-                    hits.push(HitRegion {
-                        rect: slider_rect,
-                        target: Target::VolumeSlider,
-                        scrollable: true,
-                    });
-                }
-                let volume = self
-                    .settings_state
-                    .draft_volume
-                    .unwrap_or(self.config.cues.sound_volume);
-                if sound_on && volume > 0 {
-                    let btn_y = card2_y + ROW_H * 2.0 + 8.0;
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 156.0,
-                            Y: btn_y,
-                            Width: 66.0,
-                            Height: 28.0,
-                        },
-                        target: Target::PreviewFocusSound,
-                        scrollable: true,
-                    });
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 82.0,
-                            Y: btn_y,
-                            Width: 66.0,
-                            Height: 28.0,
-                        },
-                        target: Target::PreviewBedtimeSound,
-                        scrollable: true,
-                    });
-                }
-                y = card2_y + ROW_H * 3.0 + 16.0;
-            }
-            SettingsTab::Bedtime => {
-                let enabled = self.config.bedtime.enabled;
-                let show_evening =
-                    enabled && (self.bedtime.in_evening_window || self.bedtime.skipped_tonight);
-                // Section: 计划
-                y += 22.0;
-                let card1_y = y;
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 16.0 - ui::TOGGLE_W - 6.0,
-                        Y: card1_y + 6.0,
-                        Width: ui::TOGGLE_W + 12.0,
-                        Height: ROW_H - 12.0,
-                    },
-                    target: Target::BedtimeToggle,
-                    scrollable: true,
-                });
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card1_y + ROW_H),
-                    StepperId::BedtimeTime,
-                    !enabled,
-                );
-                let chips_y = card1_y + ROW_H * 2.0 + 2.0;
-                if enabled {
-                    let chip_gap = 6.0;
-                    let chip_w = (CARD_W - 32.0 - chip_gap * 4.0) / 5.0;
-                    for (i, mins) in QUICK_BEDTIMES.into_iter().enumerate() {
-                        hits.push(HitRegion {
-                            rect: RectF {
-                                X: x + 16.0 + i as f32 * (chip_w + chip_gap),
-                                Y: chips_y,
-                                Width: chip_w,
-                                Height: 26.0,
-                            },
-                            target: Target::QuickBedtime(mins),
-                            scrollable: true,
-                        });
-                    }
-                }
-                let mut card1_h = ROW_H * 2.0 + 34.0 + 26.0;
-                if show_evening {
-                    let evening_y = card1_y + card1_h;
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 102.0,
-                            Y: evening_y + 8.0,
-                            Width: 86.0,
-                            Height: 28.0,
-                        },
-                        target: Target::SkipOrResumeTonight,
-                        scrollable: true,
-                    });
-                    card1_h += ROW_H;
-                }
-                y = card1_y + card1_h + 14.0;
-
-                // Section: 到点与延后
-                y += 22.0;
-                let card2_y = y;
-                if enabled {
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 16.0 - ui::TOGGLE_W - 6.0,
-                            Y: card2_y + 6.0,
-                            Width: ui::TOGGLE_W + 12.0,
-                            Height: ROW_H - 12.0,
-                        },
-                        target: Target::VeilToggle,
-                        scrollable: true,
-                    });
-                }
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card2_y + ROW_H),
-                    StepperId::FirstSnooze,
-                    !enabled,
-                );
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card2_y + ROW_H * 2.0),
-                    StepperId::RepeatSnooze,
-                    !enabled,
-                );
-                y = card2_y + ROW_H * 3.0 + 16.0;
-            }
-            SettingsTab::Presence => {
-                // Section: 检测模式
-                y += 22.0;
-                let card1_y = y;
-                let seg_rect = RectF {
-                    X: x + CARD_W - 216.0,
-                    Y: card1_y + 7.0,
-                    Width: 200.0,
-                    Height: 30.0,
-                };
-                for (i, cell) in ui::segmented_rects::<3>(seg_rect).into_iter().enumerate() {
-                    hits.push(HitRegion {
-                        rect: cell,
-                        target: Target::AwayMode(i),
-                        scrollable: true,
-                    });
-                }
-                y = card1_y + ROW_H + 26.0 + 14.0;
-
-                // Section: 无操作判定
-                y += 22.0;
-                let card2_y = y;
-                let auto_only = self.config.presence.mode == AwayMode::Auto;
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card2_y),
-                    StepperId::IdlePause,
-                    !auto_only,
-                );
-                push_stepper_hits(
-                    &mut hits,
-                    stepper_rect(x, card2_y + ROW_H),
-                    StepperId::CycleReset,
-                    !auto_only,
-                );
-                if auto_only {
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 16.0 - ui::TOGGLE_W - 6.0,
-                            Y: card2_y + ROW_H * 2.0 + 6.0,
-                            Width: ui::TOGGLE_W + 12.0,
-                            Height: ROW_H - 12.0,
-                        },
-                        target: Target::IdleNudgeToggle,
-                        scrollable: true,
-                    });
-                }
-                y = card2_y + ROW_H * 3.0 + 16.0;
-            }
-            SettingsTab::General => {
-                // Section: 系统
-                y += 22.0;
-                let card1_y = y;
-                match self.autostart {
-                    StartupState::Ready(_) => {
-                        hits.push(HitRegion {
-                            rect: RectF {
-                                X: x + CARD_W - 16.0 - ui::TOGGLE_W - 6.0,
-                                Y: card1_y + 6.0,
-                                Width: ui::TOGGLE_W + 12.0,
-                                Height: ROW_H - 12.0,
-                            },
-                            target: Target::AutostartToggle,
-                            scrollable: true,
-                        });
-                    }
-                    StartupState::Unavailable => {
-                        hits.push(HitRegion {
-                            rect: RectF {
-                                X: x + CARD_W - 76.0,
-                                Y: card1_y + 8.0,
-                                Width: 60.0,
-                                Height: 28.0,
-                            },
-                            target: Target::AutostartRetry,
-                            scrollable: true,
-                        });
-                    }
-                    StartupState::Loading | StartupState::Applying => {}
-                }
-                let autostart_err_h = if self.settings_state.autostart_error.is_some() {
-                    22.0
-                } else {
-                    0.0
-                };
-                let dock_row_y = card1_y + ROW_H + autostart_err_h;
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 96.0,
-                        Y: dock_row_y + 8.0,
-                        Width: 80.0,
-                        Height: 28.0,
-                    },
-                    target: Target::ResetPosition,
-                    scrollable: true,
-                });
-                y = dock_row_y + ROW_H + 14.0;
-
-                // Section: 应用
-                y += 22.0;
-                let card2_y = y;
-                let update_busy = matches!(
-                    self.update_state,
-                    UpdateState::Checking { .. }
-                        | UpdateState::Updating(_)
-                        | UpdateState::ReadyToRestart(_)
-                );
-                if !update_busy {
-                    let btn_w = match self.update_state {
-                        UpdateState::Available(_) => 106.0,
-                        _ => 84.0,
-                    };
-                    hits.push(HitRegion {
-                        rect: RectF {
-                            X: x + CARD_W - 16.0 - btn_w,
-                            Y: card2_y + 8.0,
-                            Width: btn_w,
-                            Height: 28.0,
-                        },
-                        target: Target::UpdateAction,
-                        scrollable: true,
-                    });
-                }
-                let update_err_h = if self.settings_state.update_error.is_some()
-                    || matches!(
-                        self.update_state,
-                        UpdateState::CheckFailed(_) | UpdateState::UpdateFailed(_, _)
-                    )
-                {
-                    22.0
-                } else {
-                    0.0
-                };
-                let cfg_row_y = card2_y + ROW_H + update_err_h;
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 96.0,
-                        Y: cfg_row_y + 8.0,
-                        Width: 80.0,
-                        Height: 28.0,
-                    },
-                    target: Target::OpenConfigDir,
-                    scrollable: true,
-                });
-                let reset_row_y = cfg_row_y + ROW_H;
-                let confirming = self
-                    .settings_state
-                    .reset_confirm_until
-                    .is_some_and(|until| self.tick_now < until);
-                let reset_w = if confirming { 94.0 } else { 84.0 };
-                hits.push(HitRegion {
-                    rect: RectF {
-                        X: x + CARD_W - 16.0 - reset_w,
-                        Y: reset_row_y + 8.0,
-                        Width: reset_w,
-                        Height: 28.0,
-                    },
-                    target: Target::ResetDefaults,
-                    scrollable: true,
-                });
-                y = reset_row_y + ROW_H + 16.0;
-            }
+        if let Some(tab) = SettingsTab::ALL
+            .into_iter()
+            .find(|tab| ui::rect_contains(tab.nav_rect(), x, y))
+        {
+            return Some(Target::Tab(tab));
         }
+        if !ui::rect_contains(
+            rect(CONTENT_X, CONTENT_Y, CONTENT_W, self.viewport_h()),
+            x,
+            y,
+        ) {
+            return None;
+        }
+        self.page
+            .items
+            .iter()
+            .find_map(|item| item.hit(x, y + self.scroll_y))
+    }
 
-        let content_height = y - CONTENT_Y;
-        (hits, content_height, slider_rect)
+    fn can_drag_window(&self, x: f32, y: f32) -> bool {
+        ui::rect_contains(rect(PAD, PAD, WIN_W, self.win_h), x, y)
+            && (y <= CONTENT_Y || x <= CONTENT_X)
     }
 }
 
 impl App {
-    fn settings_hit_at(&self, x: f32, y: f32, tick_now: u64) -> Option<Target> {
-        let (hits, _, _) = self.settings_paint_ctx(tick_now).settings_hit_regions();
-        let viewport_h = self.settings_state.viewport_h();
-        let in_content = x >= CONTENT_X
-            && x <= CONTENT_X + CONTENT_W
-            && y >= CONTENT_Y
-            && y <= CONTENT_Y + viewport_h;
-        for region in hits {
-            if region.scrollable {
-                if !in_content {
-                    continue;
-                }
-                let shifted = RectF {
-                    Y: region.rect.Y - self.settings_state.scroll_y,
-                    ..region.rect
-                };
-                if ui::rect_contains(shifted, x, y) {
-                    return Some(region.target);
-                }
-            } else if ui::rect_contains(region.rect, x, y) {
-                return Some(region.target);
-            }
-        }
-        None
-    }
-
-    fn settings_can_drag_window(&self, x: f32, y: f32) -> bool {
-        let win_h = self.settings_state.win_h;
-        let in_shell = x >= PAD && x <= PAD + WIN_W && y >= PAD && y <= PAD + win_h;
-        if !in_shell {
-            return false;
-        }
-        let in_header = y <= PAD + HEADER_H;
-        let in_sidebar = x <= PAD + SIDEBAR_W;
-        in_header || in_sidebar
-    }
-
     pub(super) fn draw_settings(&mut self, tick_now: u64) {
         if !self.settings_state.shown {
             return;
         }
-        let (_, content_height, slider_rect) =
-            self.settings_paint_ctx(tick_now).settings_hit_regions();
-        self.settings_state.content_height = content_height;
-        self.settings_state.slider_rect = slider_rect;
+        self.settings_state.page = self.settings_paint_ctx(tick_now).page_layout();
         self.settings_state.clamp_scroll();
 
         let Some(surface) = self.settings_state.surface.as_ref() else {
@@ -1249,11 +799,10 @@ impl App {
         };
         paint_settings_surface(surface, &self.settings_paint_ctx(tick_now));
 
-        let pos = self.settings_state.position.unwrap_or_default();
+        let pos = self.settings_state.presented_origin();
         let t = ease_out_cubic(self.settings_state.open_alpha);
-        let slide = ((1.0 - t) * 6.0 * self.settings_state.scale).round() as i32;
         let alpha = (t * 255.0).round().clamp(1.0, 255.0) as u8;
-        surface.present_alpha(self.settings, pos.x, pos.y + slide, alpha);
+        surface.present_alpha(self.settings, pos.x, pos.y, alpha);
     }
 }
 
@@ -1412,22 +961,25 @@ fn paint_settings_surface(surface: &Surface, ctx: &SettingsPaintCtx<'_>) {
 
     // Content viewport (clipped for smooth scroll)
     surface.clip_rect(CONTENT_X, CONTENT_Y, CONTENT_W, viewport_h);
-    let x = CONTENT_X + INNER_PAD;
-    let y0 = CONTENT_Y + 4.0 - ctx.settings_state.scroll_y;
-    match tab {
-        SettingsTab::Focus => ctx.paint_focus_tab(surface, x, y0),
-        SettingsTab::Cues => ctx.paint_cues_tab(surface, x, y0),
-        SettingsTab::Bedtime => ctx.paint_bedtime_tab(surface, x, y0),
-        SettingsTab::Presence => ctx.paint_presence_tab(surface, x, y0),
-        SettingsTab::General => ctx.paint_general_tab(surface, x, y0),
-    }
+    let saved = surface.save_graphics();
+    let scale = ctx.settings_state.scale;
+    surface.set_transform([
+        scale,
+        0.0,
+        0.0,
+        scale,
+        0.0,
+        -ctx.settings_state.scroll_y * scale,
+    ]);
+    ctx.paint_page(surface);
+    surface.restore_graphics(saved);
 
     // Subtle scrollbar when content overflows
     let max_scroll = ctx.settings_state.max_scroll();
     if max_scroll > 1.0 {
         let track_h = (viewport_h - 16.0).max(24.0);
         let thumb_h =
-            (track_h * (viewport_h / ctx.settings_state.content_height)).clamp(28.0, track_h);
+            (track_h * (viewport_h / ctx.settings_state.page.height)).clamp(28.0, track_h);
         let ratio = (ctx.settings_state.scroll_y / max_scroll).clamp(0.0, 1.0);
         let thumb_y = CONTENT_Y + 8.0 + (track_h - thumb_h) * ratio;
         surface.fill_rounded_rect(
@@ -1467,158 +1019,897 @@ fn paint_settings_surface(surface: &Surface, ctx: &SettingsPaintCtx<'_>) {
     }
 }
 
-impl SettingsPaintCtx<'_> {
-    fn paint_focus_tab(&self, surface: &Surface, x: f32, mut y: f32) {
-        let cfg = self.config.focus;
-        let accent = SettingsTab::Focus.accent();
+// The page is laid out in unscrolled logical coordinates. Input uses the same
+// items that were presented, even while the viewport is moving.
+#[derive(Default)]
+struct PageLayout {
+    items: Vec<PageItem>,
+    height: f32,
+}
 
-        // Liquid Focus Rhythm Timeline Card
-        let tl_card = RectF {
-            X: x,
-            Y: y,
-            Width: CARD_W,
-            Height: 76.0,
-        };
-        ui::draw_group_card(surface, tl_card);
-        self.paint_focus_timeline(surface, tl_card, cfg);
-        y += 76.0 + 14.0;
+enum PageItem {
+    Timeline(RectF),
+    Section(RectF, &'static str),
+    Row {
+        y: f32,
+        label: &'static str,
+        enabled: bool,
+        divider: bool,
+    },
+    Note {
+        rect: RectF,
+        text: String,
+        color: u32,
+    },
+    Value {
+        rect: RectF,
+        text: String,
+        color: u32,
+        font: &'static str,
+        size: f32,
+    },
+    Stepper {
+        rect: RectF,
+        id: StepperId,
+        text: String,
+        minus: bool,
+        plus: bool,
+    },
+    Chip {
+        rect: RectF,
+        target: Target,
+        text: String,
+        selected: bool,
+        enabled: bool,
+    },
+    Button {
+        rect: RectF,
+        target: Option<Target>,
+        text: String,
+        style: ButtonStyle,
+    },
+    Toggle {
+        rect: RectF,
+        target: Target,
+        enabled: bool,
+        animation: f32,
+    },
+    Segments {
+        rect: RectF,
+        targets: [Target; 3],
+        labels: [&'static str; 3],
+        active: usize,
+        animation: f32,
+    },
+    Slider {
+        rect: RectF,
+        enabled: bool,
+        volume: u8,
+    },
+}
 
-        // Section 1: 节奏
-        section_header(surface, x, y, "节奏");
-        y += 22.0;
-        let card1 = RectF {
-            X: x,
-            Y: y,
-            Width: CARD_W,
-            Height: ROW_H * 3.0,
-        };
-        ui::draw_group_card(surface, card1);
-
-        // Row 0: Presets
-        row_label(surface, x, y, "预设", false);
-        let active_preset = cfg.matching_preset();
-        let chip_y = y + 9.0;
-        let chip_h = 26.0;
-        let chip_gap = 6.0;
-        let chips_x = x + 98.0;
-        let chips_w = CARD_W - 114.0;
-        let chip_w = (chips_w - chip_gap * 3.0) / 4.0;
-        for (i, preset) in FocusPreset::ALL.into_iter().enumerate() {
-            let rect = RectF {
-                X: chips_x + i as f32 * (chip_w + chip_gap),
-                Y: chip_y,
-                Width: chip_w,
-                Height: chip_h,
-            };
-            ui::draw_chip(
-                surface,
+impl PageItem {
+    fn hit(&self, x: f32, y: f32) -> Option<Target> {
+        let contains = |rect| ui::rect_contains(rect, x, y);
+        match *self {
+            Self::Stepper {
                 rect,
-                preset_label(preset),
-                active_preset == Some(preset),
-                self.settings_state.hovered == Some(Target::Preset(preset)),
-                false,
-                accent,
-                false,
-            );
+                id,
+                minus,
+                plus,
+                ..
+            } if contains(rect) => {
+                let (left, _, right) = ui::stepper_rects(rect);
+                if contains(left) {
+                    minus.then_some(Target::Stepper(id, -1))
+                } else if contains(right) {
+                    plus.then_some(Target::Stepper(id, 1))
+                } else {
+                    (minus || plus).then_some(Target::StepperBody(id))
+                }
+            }
+            Self::Chip {
+                rect,
+                target,
+                enabled,
+                ..
+            }
+            | Self::Toggle {
+                rect,
+                target,
+                enabled,
+                ..
+            } => (enabled && contains(rect)).then_some(target),
+            Self::Button { rect, target, .. } if contains(rect) => target,
+            Self::Segments { rect, targets, .. } => ui::segmented_rects::<3>(rect)
+                .into_iter()
+                .position(contains)
+                .map(|i| targets[i]),
+            Self::Slider { rect, enabled, .. } => {
+                (enabled && contains(rect)).then_some(Target::VolumeSlider)
+            }
+            _ => None,
         }
+    }
+}
 
-        // Row 1: Work mins
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "专注时长", false);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H),
+const CARD_X: f32 = CONTENT_X + INNER_PAD;
+const RIGHT: f32 = CARD_X + CARD_W - 16.0;
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
+    RectF {
+        X: x,
+        Y: y,
+        Width: width,
+        Height: height,
+    }
+}
+
+impl PageLayout {
+    fn section(&mut self, title: &'static str, height: f32) -> f32 {
+        let y = CONTENT_Y + self.height + 22.0;
+        self.items
+            .push(PageItem::Section(rect(CARD_X, y, CARD_W, height), title));
+        self.height += 22.0 + height + 14.0;
+        y
+    }
+
+    fn row(&mut self, y: f32, label: &'static str, enabled: bool, divider: bool) {
+        self.items.push(PageItem::Row {
+            y,
+            label,
+            enabled,
+            divider,
+        });
+    }
+
+    fn note(&mut self, y: f32, text: impl Into<String>, color: u32) {
+        self.items.push(PageItem::Note {
+            rect: rect(CARD_X + 16.0, y, CARD_W - 32.0, 20.0),
+            text: text.into(),
+            color,
+        });
+    }
+
+    fn status(&mut self, y: f32, reserved: f32, text: impl Into<String>, color: u32) {
+        self.items.push(PageItem::Value {
+            rect: rect(CARD_X + 160.0, y, CARD_W - 176.0 - reserved, ROW_H),
+            text: text.into(),
+            color,
+            font: ui::FONT_UI,
+            size: 12.5,
+        });
+    }
+
+    fn stepper(
+        &mut self,
+        y: f32,
+        label: &'static str,
+        divider: bool,
+        id: StepperId,
+        config: AppConfig,
+        text: String,
+    ) {
+        // Use the actual edit rules for both end stops, including dependent bounds.
+        let minus = stepped_config(config, id, -1, false) != config;
+        let plus = stepped_config(config, id, 1, false) != config;
+        self.row(y, label, minus || plus, divider);
+        self.items.push(PageItem::Stepper {
+            rect: stepper_rect(CARD_X, y),
+            id,
+            text,
+            minus,
+            plus,
+        });
+    }
+
+    fn button(
+        &mut self,
+        y: f32,
+        width: f32,
+        target: Option<Target>,
+        text: impl Into<String>,
+        style: ButtonStyle,
+    ) {
+        self.items.push(PageItem::Button {
+            rect: rect(RIGHT - width, y + 8.0, width, 28.0),
+            target,
+            text: text.into(),
+            style,
+        });
+    }
+
+    fn toggle(&mut self, y: f32, target: Target, enabled: bool, animation: f32) {
+        self.items.push(PageItem::Toggle {
+            rect: rect(
+                RIGHT - ui::TOGGLE_W - 6.0,
+                y + 6.0,
+                ui::TOGGLE_W + 12.0,
+                ROW_H - 12.0,
+            ),
+            target,
+            enabled,
+            animation,
+        });
+    }
+
+    fn segments(
+        &mut self,
+        y: f32,
+        target: fn(usize) -> Target,
+        labels: [&'static str; 3],
+        active: usize,
+        animation: f32,
+    ) {
+        self.items.push(PageItem::Segments {
+            rect: rect(RIGHT - 200.0, y + 7.0, 200.0, 30.0),
+            targets: std::array::from_fn(target),
+            labels,
+            active,
+            animation,
+        });
+    }
+}
+
+impl SettingsPaintCtx<'_> {
+    fn page_layout(&self) -> PageLayout {
+        let mut page = PageLayout {
+            items: Vec::with_capacity(20),
+            height: 4.0,
+        };
+        match self.settings_state.tab {
+            SettingsTab::Focus => self.layout_focus(&mut page),
+            SettingsTab::Cues => self.layout_cues(&mut page),
+            SettingsTab::Bedtime => self.layout_bedtime(&mut page),
+            SettingsTab::Presence => self.layout_presence(&mut page),
+            SettingsTab::General => self.layout_general(&mut page),
+        }
+        page.height += 2.0; // Last card has 16px bottom padding instead of a 14px gap.
+        page
+    }
+
+    fn layout_focus(&self, page: &mut PageLayout) {
+        let cfg = self.config.focus;
+        page.items.push(PageItem::Timeline(rect(
+            CARD_X,
+            CONTENT_Y + page.height,
+            CARD_W,
+            76.0,
+        )));
+        page.height += 76.0 + 14.0;
+        let y = page.section("节奏", ROW_H * 3.0);
+        page.row(y, "预设", true, false);
+        let active = cfg.matching_preset();
+        let width = (CARD_W - 114.0 - 6.0 * 3.0) / 4.0;
+        for (i, preset) in FocusPreset::ALL.into_iter().enumerate() {
+            page.items.push(PageItem::Chip {
+                rect: rect(
+                    CARD_X + 98.0 + i as f32 * (width + 6.0),
+                    y + 9.0,
+                    width,
+                    26.0,
+                ),
+                target: Target::Preset(preset),
+                text: preset_label(preset).into(),
+                selected: active == Some(preset),
+                enabled: true,
+            });
+        }
+        page.stepper(
+            y + ROW_H,
+            "专注时长",
+            true,
             StepperId::WorkMins,
-            &format!("{} 分钟", cfg.work_mins),
-            cfg.work_mins <= 5,
-            cfg.work_mins >= 120,
-            false,
-            accent,
-            false,
+            self.config,
+            format!("{} 分钟", cfg.work_mins),
         );
-
-        // Row 2: Bonus mins
-        row_divider(surface, x, y + ROW_H * 2.0);
-        row_label(surface, x, y + ROW_H * 2.0, "双倍窗口", false);
-        let max_bonus = 15.min(cfg.work_mins.saturating_sub(1));
         let bonus_text = if cfg.bonus_mins == 0 {
             "关闭".to_owned()
         } else {
             format!("±{} 分钟", cfg.bonus_mins)
         };
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H * 2.0),
+        page.stepper(
+            y + ROW_H * 2.0,
+            "双倍窗口",
+            true,
             StepperId::BonusMins,
-            &bonus_text,
-            cfg.bonus_mins == 0,
-            cfg.bonus_mins >= max_bonus,
-            false,
-            Palette::GOLD.mid,
-            false,
+            self.config,
+            bonus_text,
         );
 
-        y += ROW_H * 3.0 + 14.0;
-
-        // Section 2: 休息
-        section_header(surface, x, y, "休息");
-        y += 22.0;
-        let card2 = RectF {
-            X: x,
-            Y: y,
-            Width: CARD_W,
-            Height: ROW_H * 3.0,
-        };
-        ui::draw_group_card(surface, card2);
-
-        // Row 0: Short rest
-        row_label(surface, x, y, "小休息", false);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y),
+        let y = page.section("休息", ROW_H * 3.0);
+        page.stepper(
+            y,
+            "小休息",
+            false,
             StepperId::ShortRestSecs,
-            &format_short_rest(cfg.short_rest_secs),
-            cfg.short_rest_secs <= 10,
-            cfg.short_rest_secs >= 600,
-            false,
-            accent,
-            false,
+            self.config,
+            format_short_rest(cfg.short_rest_secs),
         );
-
-        // Row 1: Long rest
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "大休息", false);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H),
+        page.stepper(
+            y + ROW_H,
+            "大休息",
+            true,
             StepperId::LongRestMins,
-            &format!("{} 分钟", cfg.long_rest_mins),
-            cfg.long_rest_mins <= 1,
-            cfg.long_rest_mins >= 60,
-            false,
-            accent,
-            false,
+            self.config,
+            format!("{} 分钟", cfg.long_rest_mins),
         );
-
-        // Row 2: Interval
-        row_divider(surface, x, y + ROW_H * 2.0);
-        row_label(surface, x, y + ROW_H * 2.0, "大休息间隔", false);
         let interval_text = if cfg.long_rest_interval == 1 {
             "每轮".to_owned()
         } else {
             format!("每 {} 轮", cfg.long_rest_interval)
         };
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H * 2.0),
+        page.stepper(
+            y + ROW_H * 2.0,
+            "大休息间隔",
+            true,
             StepperId::LongRestInterval,
-            &interval_text,
-            cfg.long_rest_interval <= 1,
-            cfg.long_rest_interval >= 8,
-            false,
-            accent,
-            false,
+            self.config,
+            interval_text,
         );
+    }
+
+    fn layout_cues(&self, page: &mut PageLayout) {
+        let cues = self.config.cues;
+        let state = self.settings_state;
+        let is_auto = cues.visual_cue_mode == VisualCueMode::Auto;
+        let extra = if is_auto { 22.0 } else { 0.0 };
+        let y = page.section("视觉", ROW_H * 2.0 + extra);
+        page.row(y, "视觉增强", true, false);
+        page.segments(
+            y,
+            Target::VisualCue,
+            ["自动", "标准", "增强"],
+            visual_mode_index(cues.visual_cue_mode),
+            state.anim_visual_seg,
+        );
+        if is_auto {
+            let (status, color) = if self.visual_cue_level.is_enhanced() {
+                (
+                    "系统静音时自动增强（当前：增强）",
+                    Palette::BLUE.accent_text.argb(1.0),
+                )
+            } else {
+                ("系统静音时自动增强（当前：标准）", ui::TEXT_MUTED)
+            };
+            page.note(y + ROW_H - 4.0, status, color);
+        }
+        let preview_y = y + ROW_H + extra;
+        page.row(preview_y, "效果预览", true, true);
+        page.button(
+            preview_y,
+            90.0,
+            Some(Target::PreviewVisual),
+            "试看光效",
+            ButtonStyle::Accent(SettingsTab::Cues.accent()),
+        );
+
+        let y = page.section("提示音", ROW_H * 3.0);
+        page.row(y, "提示音", true, false);
+        page.toggle(y, Target::SoundToggle, true, state.anim_sound_toggle);
+        let enabled = cues.sound_enabled;
+        let volume = state.volume(self.config);
+        page.row(y + ROW_H, "音量", enabled, true);
+        page.items.push(PageItem::Slider {
+            rect: rect(RIGHT - 198.0, y + ROW_H + 8.0, 150.0, 28.0),
+            enabled,
+            volume,
+        });
+        page.items.push(PageItem::Value {
+            rect: rect(RIGHT - 42.0, y + ROW_H, 42.0, ROW_H),
+            text: format!("{volume}%"),
+            color: if enabled {
+                ui::TEXT_SECONDARY
+            } else {
+                ui::TEXT_DISABLED
+            },
+            font: ui::FONT_NUM,
+            size: 13.0,
+        });
+        let can_preview = enabled && volume > 0;
+        let y = y + ROW_H * 2.0;
+        page.row(y, "试听", can_preview, true);
+        for (target, text, offset) in [
+            (Target::PreviewFocusSound, "专注", 140.0),
+            (Target::PreviewBedtimeSound, "就寝", 66.0),
+        ] {
+            page.items.push(PageItem::Button {
+                rect: rect(RIGHT - offset, y + 8.0, 66.0, 28.0),
+                target: can_preview.then_some(target),
+                text: text.into(),
+                style: ButtonStyle::Secondary,
+            });
+        }
+    }
+
+    fn layout_bedtime(&self, page: &mut PageLayout) {
+        let cfg = self.config.bedtime;
+        let enabled = cfg.enabled;
+        let show_evening =
+            enabled && (self.bedtime.in_evening_window || self.bedtime.skipped_tonight);
+        let base_h = ROW_H * 2.0 + 60.0;
+        let y = page.section("计划", base_h + if show_evening { ROW_H } else { 0.0 });
+        page.row(y, "就寝提醒", true, false);
+        page.toggle(
+            y,
+            Target::BedtimeToggle,
+            true,
+            self.settings_state.anim_bedtime_toggle,
+        );
+        page.stepper(
+            y + ROW_H,
+            "就寝时间",
+            true,
+            StepperId::BedtimeTime,
+            self.config,
+            cfg.format_time(),
+        );
+
+        let chips_y = y + ROW_H * 2.0 + 2.0;
+        let width = (CARD_W - 32.0 - 6.0 * 4.0) / 5.0;
+        for (i, mins) in QUICK_BEDTIMES.into_iter().enumerate() {
+            page.items.push(PageItem::Chip {
+                rect: rect(
+                    CARD_X + 16.0 + i as f32 * (width + 6.0),
+                    chips_y,
+                    width,
+                    26.0,
+                ),
+                target: Target::QuickBedtime(mins),
+                text: format_clock_minutes(mins as i32),
+                selected: cfg.minutes % 1440 == mins,
+                enabled,
+            });
+        }
+        let bed_mins = (cfg.minutes % 1440) as i32;
+        let wind_str = format_clock_minutes(bed_mins - (WINDDOWN_SECS / 60) as i32);
+        let last_str = format_clock_minutes(bed_mins - (LAST_CALL_SECS / 60) as i32);
+        let schedule_str = format!(
+            "{wind_str} 收尾 · {last_str} 倒计时 · {} 提醒",
+            cfg.format_time()
+        );
+        page.note(
+            chips_y + 30.0,
+            schedule_str,
+            if enabled {
+                ui::TEXT_MUTED
+            } else {
+                ui::TEXT_DISABLED
+            },
+        );
+        if show_evening {
+            let y = y + base_h;
+            page.row(y, "今晚状态", true, true);
+            let (text, color, button) = if self.bedtime.skipped_tonight {
+                (
+                    "已跳过",
+                    Palette::TWILIGHT.accent_text.argb(1.0),
+                    "恢复今晚",
+                )
+            } else {
+                ("按时提醒", ui::TEXT_MUTED, "跳过今晚")
+            };
+            page.items.push(PageItem::Value {
+                rect: rect(CARD_X + 140.0, y, CARD_W - 252.0, ROW_H),
+                text: text.into(),
+                color,
+                font: ui::FONT_UI,
+                size: 12.5,
+            });
+            page.button(
+                y,
+                86.0,
+                Some(Target::SkipOrResumeTonight),
+                button,
+                ButtonStyle::Secondary,
+            );
+        }
+
+        let y = page.section("到点与延后", ROW_H * 3.0);
+        page.row(y, "渐暗夜幕", enabled, false);
+        page.toggle(
+            y,
+            Target::VeilToggle,
+            enabled,
+            self.settings_state.anim_veil_toggle,
+        );
+        page.stepper(
+            y + ROW_H,
+            "首次延后",
+            true,
+            StepperId::FirstSnooze,
+            self.config,
+            format!("{} 分钟", cfg.first_snooze_mins),
+        );
+        page.stepper(
+            y + ROW_H * 2.0,
+            "再次延后",
+            true,
+            StepperId::RepeatSnooze,
+            self.config,
+            format!("{} 分钟", cfg.repeat_snooze_mins),
+        );
+    }
+
+    fn layout_presence(&self, page: &mut PageLayout) {
+        let cfg = self.config.presence;
+        let y = page.section("检测模式", ROW_H + 26.0);
+        page.row(y, "模式", true, false);
+        page.segments(
+            y,
+            Target::AwayMode,
+            ["自动", "仅锁屏", "关闭"],
+            away_mode_index(cfg.mode),
+            self.settings_state.anim_away_seg,
+        );
+        let desc = match cfg.mode {
+            AwayMode::Auto => "锁屏、熄屏、睡眠或无操作时暂停",
+            AwayMode::LockOnly => "仅在锁屏或睡眠时暂停",
+            AwayMode::Off => "始终连续计时",
+        };
+        page.note(y + ROW_H - 2.0, desc, ui::TEXT_MUTED);
+
+        let y = page.section("无操作判定", ROW_H * 3.0);
+        page.stepper(
+            y,
+            "无操作暂停",
+            false,
+            StepperId::IdlePause,
+            self.config,
+            format!("{} 分钟", cfg.idle_pause_mins),
+        );
+        page.stepper(
+            y + ROW_H,
+            "重置轮次",
+            true,
+            StepperId::CycleReset,
+            self.config,
+            format!("{} 分钟", cfg.cycle_reset_mins),
+        );
+        let enabled = cfg.mode == AwayMode::Auto;
+        page.row(y + ROW_H * 2.0, "闲置提醒", enabled, true);
+        page.toggle(
+            y + ROW_H * 2.0,
+            Target::IdleNudgeToggle,
+            enabled,
+            self.settings_state.anim_idle_nudge_toggle,
+        );
+    }
+
+    fn layout_general(&self, page: &mut PageLayout) {
+        let accent = SettingsTab::General.accent();
+        let autostart_err = self.settings_state.autostart_error.as_deref();
+        let autostart_err_h = if autostart_err.is_some() { 22.0 } else { 0.0 };
+        let y = page.section("系统", ROW_H * 2.0 + autostart_err_h);
+        page.row(y, "开机自启动", true, false);
+        match self.autostart {
+            StartupState::Loading => page.status(y, 0.0, "读取中…", ui::TEXT_MUTED),
+            StartupState::Applying => {
+                page.status(y, 0.0, "应用中…", Palette::BLUE.accent_text.argb(1.0))
+            }
+            StartupState::Ready(_) => page.toggle(
+                y,
+                Target::AutostartToggle,
+                true,
+                self.settings_state.anim_autostart_toggle,
+            ),
+            StartupState::Unavailable => {
+                page.status(y, 70.0, "不可用", 0xffe8ba82);
+                page.button(
+                    y,
+                    60.0,
+                    Some(Target::AutostartRetry),
+                    "重试",
+                    ButtonStyle::Secondary,
+                );
+            }
+        }
+        if let Some(err) = autostart_err {
+            page.note(y + ROW_H - 4.0, err, 0xfff0c48a);
+        }
+        let dock_y = y + ROW_H + autostart_err_h;
+        page.row(dock_y, "胶囊位置", true, true);
+        page.status(dock_y, 90.0, edge_label(self.edge), ui::TEXT_MUTED);
+        page.button(
+            dock_y,
+            80.0,
+            Some(Target::ResetPosition),
+            "重置位置",
+            ButtonStyle::Secondary,
+        );
+
+        let inline_update_err = self
+            .settings_state
+            .update_error
+            .as_deref()
+            .or_else(|| match self.update_state {
+                UpdateState::CheckFailed(msg) | UpdateState::UpdateFailed(_, msg) => {
+                    Some(msg.as_str())
+                }
+                _ => None,
+            });
+        let update_err_h = if inline_update_err.is_some() {
+            22.0
+        } else {
+            0.0
+        };
+        let y = page.section("应用", ROW_H * 3.0 + update_err_h);
+        page.row(y, "版本", true, false);
+        let (status_text, status_color, btn_label, btn_w, btn_style, target) =
+            match self.update_state {
+                UpdateState::Idle | UpdateState::UpToDate { manual: false } => (
+                    format!("v{CURRENT_VERSION}"),
+                    ui::TEXT_MUTED,
+                    "检查更新".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    Some(Target::UpdateCheck),
+                ),
+                UpdateState::Checking { .. } => (
+                    format!("v{CURRENT_VERSION} · 检查中…"),
+                    ui::TEXT_MUTED,
+                    "检查中…".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    None,
+                ),
+                UpdateState::UpToDate { manual: true } => (
+                    format!("v{CURRENT_VERSION} · 已是最新"),
+                    Palette::BLUE.accent_text.argb(0.95),
+                    "检查更新".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    Some(Target::UpdateCheck),
+                ),
+                UpdateState::Available(info) => (
+                    format!("v{CURRENT_VERSION}"),
+                    ui::TEXT_MUTED,
+                    format!("更新到 v{}", info.version),
+                    106.0,
+                    ButtonStyle::Accent(accent),
+                    Some(Target::UpdateInstall(info.version)),
+                ),
+                UpdateState::Updating(ver) => (
+                    format!("正在下载 v{ver}…"),
+                    Palette::BLUE.accent_text.argb(0.95),
+                    "下载中…".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    None,
+                ),
+                UpdateState::ReadyToRestart(_) => (
+                    "正在重启…".to_owned(),
+                    Palette::BLUE.accent_text.argb(1.0),
+                    "重启中…".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    None,
+                ),
+                UpdateState::NoRelease => (
+                    format!("v{CURRENT_VERSION} · 暂无发布"),
+                    ui::TEXT_MUTED,
+                    "检查更新".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    Some(Target::UpdateCheck),
+                ),
+                UpdateState::CheckFailed(_) => (
+                    format!("v{CURRENT_VERSION} · 检查失败"),
+                    0xffe8ba82,
+                    "重试".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    Some(Target::UpdateCheck),
+                ),
+                UpdateState::UpdateFailed(info, _) => (
+                    format!("v{} 更新失败", info.version),
+                    0xffe8ba82,
+                    "重试更新".to_owned(),
+                    84.0,
+                    ButtonStyle::Secondary,
+                    Some(Target::UpdateInstall(info.version)),
+                ),
+            };
+        page.items.push(PageItem::Value {
+            rect: rect(CARD_X + 110.0, y, CARD_W - 136.0 - btn_w, ROW_H),
+            text: status_text,
+            color: status_color,
+            font: ui::FONT_UI,
+            size: 12.5,
+        });
+        page.button(y, btn_w, target, btn_label, btn_style);
+        if let Some(err) = inline_update_err {
+            page.note(y + ROW_H - 4.0, err, 0xfff0c48a);
+        }
+        let cfg_y = y + ROW_H + update_err_h;
+        page.row(cfg_y, "配置文件", true, true);
+        page.items.push(PageItem::Value {
+            rect: rect(CARD_X + 160.0, cfg_y, CARD_W - 266.0, ROW_H),
+            text: "config.ini".into(),
+            color: ui::TEXT_MUTED,
+            font: ui::FONT_NUM,
+            size: 12.5,
+        });
+        page.button(
+            cfg_y,
+            80.0,
+            Some(Target::OpenConfigDir),
+            "打开目录",
+            ButtonStyle::Secondary,
+        );
+
+        let reset_y = cfg_y + ROW_H;
+        page.row(reset_y, "重置设置", true, true);
+        let confirming = self
+            .settings_state
+            .reset_confirm_until
+            .is_some_and(|until| self.tick_now < until);
+        page.button(
+            reset_y,
+            if confirming { 94.0 } else { 84.0 },
+            Some(Target::ResetDefaults),
+            if confirming {
+                "确认恢复？"
+            } else {
+                "恢复默认"
+            },
+            if confirming {
+                ButtonStyle::Danger
+            } else {
+                ButtonStyle::Secondary
+            },
+        );
+    }
+
+    fn paint_page(&self, surface: &Surface) {
+        let state = self.settings_state;
+        let accent = state.tab.accent();
+        let hovered = |t| state.hovered == Some(t);
+        let pressed = |t| state.pressed == Some(t);
+        for item in &state.page.items {
+            match *item {
+                PageItem::Timeline(card) => {
+                    ui::draw_group_card(surface, card);
+                    self.paint_focus_timeline(surface, card, self.config.focus);
+                }
+                PageItem::Section(card, title) => {
+                    section_header(surface, card.X, card.Y - 22.0, title);
+                    ui::draw_group_card(surface, card);
+                }
+                PageItem::Row {
+                    y,
+                    label,
+                    enabled,
+                    divider,
+                } => {
+                    if divider {
+                        row_divider(surface, CARD_X, y);
+                    }
+                    row_label(surface, CARD_X, y, label, !enabled);
+                }
+                PageItem::Note {
+                    rect,
+                    ref text,
+                    color,
+                } => surface.text_aligned(
+                    text,
+                    ui::FONT_UI,
+                    12.0,
+                    false,
+                    rect,
+                    color,
+                    StringAlignmentNear,
+                ),
+                PageItem::Value {
+                    rect,
+                    ref text,
+                    color,
+                    font,
+                    size,
+                } => surface.text_aligned(text, font, size, false, rect, color, StringAlignmentFar),
+                PageItem::Stepper {
+                    rect,
+                    id,
+                    ref text,
+                    minus,
+                    plus,
+                } => {
+                    let left = Target::Stepper(id, -1);
+                    let right = Target::Stepper(id, 1);
+                    ui::draw_stepper(
+                        surface,
+                        rect,
+                        text,
+                        hovered(left),
+                        hovered(right),
+                        pressed(left),
+                        pressed(right),
+                        !minus,
+                        !plus,
+                        !minus && !plus,
+                        if id == StepperId::BonusMins {
+                            Palette::GOLD.mid
+                        } else {
+                            accent
+                        },
+                        id == StepperId::BedtimeTime,
+                    );
+                }
+                PageItem::Chip {
+                    rect,
+                    target,
+                    ref text,
+                    selected,
+                    enabled,
+                } => ui::draw_chip(
+                    surface,
+                    rect,
+                    text,
+                    selected,
+                    hovered(target),
+                    !enabled,
+                    accent,
+                    matches!(target, Target::QuickBedtime(_)),
+                ),
+                PageItem::Button {
+                    rect,
+                    target,
+                    ref text,
+                    style,
+                } => ui::draw_button(
+                    surface,
+                    rect,
+                    text,
+                    style,
+                    target.is_some_and(hovered),
+                    target.is_some_and(pressed),
+                    target.is_none(),
+                ),
+                PageItem::Toggle {
+                    rect,
+                    target,
+                    enabled,
+                    animation,
+                } => ui::draw_toggle(
+                    surface,
+                    rect.X + 6.0,
+                    rect.Y + (rect.Height - ui::TOGGLE_H) * 0.5,
+                    animation,
+                    hovered(target),
+                    !enabled,
+                    accent,
+                ),
+                PageItem::Segments {
+                    rect,
+                    targets,
+                    labels,
+                    active,
+                    animation,
+                } => ui::draw_segmented(
+                    surface,
+                    rect,
+                    labels,
+                    active,
+                    animation,
+                    targets.into_iter().position(hovered),
+                    false,
+                    accent,
+                ),
+                PageItem::Slider {
+                    rect,
+                    enabled,
+                    volume,
+                } => ui::draw_slider(
+                    surface,
+                    rect,
+                    f32::from(volume) / 100.0,
+                    hovered(Target::VolumeSlider),
+                    state.draft_volume.is_some(),
+                    !enabled,
+                    accent,
+                ),
+            }
+        }
     }
 
     fn paint_focus_timeline(&self, surface: &Surface, card: RectF, cfg: FocusConfig) {
@@ -1689,7 +1980,10 @@ impl SettingsPaintCtx<'_> {
                     X: bar_x + blue_w,
                     Y: bar_y,
                 },
-                &[Palette::BLUE.bottom.argb(0.95), Palette::BLUE.top.argb(0.95)],
+                &[
+                    Palette::BLUE.bottom.argb(0.95),
+                    Palette::BLUE.top.argb(0.95),
+                ],
                 &[0.0, 1.0],
             );
         }
@@ -1748,7 +2042,14 @@ impl SettingsPaintCtx<'_> {
 
         // Crisp marker tick at optimal work_secs
         let opt_x = bar_x + (cfg.work_secs() as f32 / total_secs) * bar_w;
-        surface.line(opt_x, bar_y - 2.0, opt_x, bar_y + bar_h + 2.0, 0xe8ffffff, 1.4);
+        surface.line(
+            opt_x,
+            bar_y - 2.0,
+            opt_x,
+            bar_y + bar_h + 2.0,
+            0xe8ffffff,
+            1.4,
+        );
 
         // Bottom timestamps: cleanly spaced without overlap
         let tick_y = bar_y + bar_h + 8.0;
@@ -1774,7 +2075,11 @@ impl SettingsPaintCtx<'_> {
                 format_mins_secs(cfg.limit_secs())
             )
         } else {
-            format!("专注 {} · 超时 {}+", format_mins_secs(cfg.work_secs()), format_mins_secs(cfg.work_secs()))
+            format!(
+                "专注 {} · 超时 {}+",
+                format_mins_secs(cfg.work_secs()),
+                format_mins_secs(cfg.work_secs())
+            )
         };
         surface.text_aligned(
             &right_label,
@@ -1795,1010 +2100,59 @@ impl SettingsPaintCtx<'_> {
             StringAlignmentFar,
         );
     }
+}
 
-    fn paint_cues_tab(&self, surface: &Surface, x: f32, mut y: f32) {
-        let cues = self.config.cues;
-        let accent = SettingsTab::Cues.accent();
-        let is_auto = cues.visual_cue_mode == VisualCueMode::Auto;
-        let auto_extra = if is_auto { 22.0 } else { 0.0 };
-
-        // Section 1: 视觉
-        section_header(surface, x, y, "视觉");
-        y += 22.0;
-        let card1_h = ROW_H * 2.0 + auto_extra;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: card1_h,
-            },
-        );
-
-        row_label(surface, x, y, "视觉增强", false);
-        let hovered_seg = match self.settings_state.hovered {
-            Some(Target::VisualCue(i)) => Some(i),
-            _ => None,
-        };
-        ui::draw_segmented(
-            surface,
-            RectF {
-                X: x + CARD_W - 216.0,
-                Y: y + 7.0,
-                Width: 200.0,
-                Height: 30.0,
-            },
-            ["自动", "标准", "增强"],
-            visual_mode_index(cues.visual_cue_mode),
-            self.settings_state.anim_visual_seg,
-            hovered_seg,
-            false,
-            accent,
-        );
-
-        if is_auto {
-            let status = if self.visual_cue_level.is_enhanced() {
-                "系统静音时自动增强（当前：增强）"
+fn stepped_config(config: AppConfig, id: StepperId, steps: i32, fine: bool) -> AppConfig {
+    let mut next = config;
+    // Fine (wheel) increments are constant, so a multi-notch edit is one delta.
+    let add = |value: &mut u32, stride: i32| {
+        *value = value.saturating_add_signed(steps * stride);
+    };
+    match id {
+        StepperId::WorkMins => add(&mut next.focus.work_mins, if fine { 1 } else { 5 }),
+        StepperId::BonusMins => add(&mut next.focus.bonus_mins, 1),
+        StepperId::ShortRestSecs => {
+            let cur = next.focus.short_rest_secs;
+            let large = !fine && (cur > 60 || (cur == 60 && steps > 0));
+            add(&mut next.focus.short_rest_secs, if large { 30 } else { 10 });
+        }
+        StepperId::LongRestMins | StepperId::CycleReset => {
+            let value = if id == StepperId::LongRestMins {
+                &mut next.focus.long_rest_mins
+            } else if next.presence.mode == AwayMode::Auto {
+                &mut next.presence.cycle_reset_mins
             } else {
-                "系统静音时自动增强（当前：标准）"
+                return config;
             };
-            surface.text_aligned(
-                status,
-                ui::FONT_UI,
-                12.0,
-                false,
-                RectF {
-                    X: x + 16.0,
-                    Y: y + ROW_H - 4.0,
-                    Width: CARD_W - 32.0,
-                    Height: 20.0,
-                },
-                if self.visual_cue_level.is_enhanced() {
-                    Palette::BLUE.accent_text.argb(1.0)
-                } else {
-                    ui::TEXT_MUTED
-                },
-                StringAlignmentNear,
-            );
+            let large = !fine && (*value > 15 || (*value == 15 && steps > 0));
+            add(value, if large { 5 } else { 1 });
         }
-
-        let preview_y = y + ROW_H + auto_extra;
-        row_divider(surface, x, preview_y);
-        row_label(surface, x, preview_y, "效果预览", false);
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 106.0,
-                Y: preview_y + 8.0,
-                Width: 90.0,
-                Height: 28.0,
-            },
-            "试看光效",
-            ButtonStyle::Accent(accent),
-            self.settings_state.hovered == Some(Target::PreviewVisual),
-            self.settings_state.pressed == Some(Target::PreviewVisual),
-            false,
-        );
-
-        y += card1_h + 14.0;
-
-        // Section 2: 提示音
-        section_header(surface, x, y, "提示音");
-        y += 22.0;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: ROW_H * 3.0,
-            },
-        );
-
-        // Row 0: Sound toggle
-        row_label(surface, x, y, "提示音", false);
-        ui::draw_toggle(
-            surface,
-            x + CARD_W - 16.0 - ui::TOGGLE_W,
-            y + (ROW_H - ui::TOGGLE_H) * 0.5,
-            self.settings_state.anim_sound_toggle,
-            self.settings_state.hovered == Some(Target::SoundToggle),
-            false,
-            accent,
-        );
-
-        // Row 1: Volume slider
-        let sound_on = cues.sound_enabled;
-        let vol = self.settings_state.draft_volume.unwrap_or(cues.sound_volume);
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "音量", !sound_on);
-        ui::draw_slider(
-            surface,
-            RectF {
-                X: x + CARD_W - 214.0,
-                Y: y + ROW_H + 8.0,
-                Width: 150.0,
-                Height: 28.0,
-            },
-            f32::from(vol) / 100.0,
-            self.settings_state.hovered == Some(Target::VolumeSlider),
-            self.settings_state.slider_dragging,
-            !sound_on,
-            accent,
-        );
-        surface.text_aligned(
-            &format!("{vol}%"),
-            ui::FONT_NUM,
-            13.0,
-            false,
-            RectF {
-                X: x + CARD_W - 58.0,
-                Y: y + ROW_H,
-                Width: 42.0,
-                Height: ROW_H,
-            },
-            if sound_on {
-                ui::TEXT_SECONDARY
-            } else {
-                ui::TEXT_DISABLED
-            },
-            StringAlignmentFar,
-        );
-
-        // Row 2: Sound preview
-        let can_preview = sound_on && vol > 0;
-        row_divider(surface, x, y + ROW_H * 2.0);
-        row_label(surface, x, y + ROW_H * 2.0, "试听", !can_preview);
-        let btn_y = y + ROW_H * 2.0 + 8.0;
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 156.0,
-                Y: btn_y,
-                Width: 66.0,
-                Height: 28.0,
-            },
-            "专注",
-            ButtonStyle::Secondary,
-            self.settings_state.hovered == Some(Target::PreviewFocusSound),
-            self.settings_state.pressed == Some(Target::PreviewFocusSound),
-            !can_preview,
-        );
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 82.0,
-                Y: btn_y,
-                Width: 66.0,
-                Height: 28.0,
-            },
-            "就寝",
-            ButtonStyle::Secondary,
-            self.settings_state.hovered == Some(Target::PreviewBedtimeSound),
-            self.settings_state.pressed == Some(Target::PreviewBedtimeSound),
-            !can_preview,
-        );
+        StepperId::LongRestInterval => add(&mut next.focus.long_rest_interval, 1),
+        StepperId::BedtimeTime if next.bedtime.enabled => next
+            .bedtime
+            .step_minutes(steps * if fine { 5 } else { STEP_MINUTES }),
+        StepperId::FirstSnooze if next.bedtime.enabled => add(
+            &mut next.bedtime.first_snooze_mins,
+            if fine { 1 } else { 5 },
+        ),
+        StepperId::RepeatSnooze if next.bedtime.enabled => add(
+            &mut next.bedtime.repeat_snooze_mins,
+            if fine { 1 } else { 5 },
+        ),
+        StepperId::IdlePause if next.presence.mode == AwayMode::Auto => {
+            add(&mut next.presence.idle_pause_mins, 1)
+        }
+        _ => return config,
     }
-
-    fn paint_bedtime_tab(&self, surface: &Surface, x: f32, mut y: f32) {
-        let cfg = self.config.bedtime;
-        let enabled = cfg.enabled;
-        let accent = SettingsTab::Bedtime.accent();
-        let show_evening =
-            enabled && (self.bedtime.in_evening_window || self.bedtime.skipped_tonight);
-
-        // Section 1: 计划
-        section_header(surface, x, y, "计划");
-        y += 22.0;
-        let card1_h = ROW_H * 2.0 + 34.0 + 26.0 + if show_evening { ROW_H } else { 0.0 };
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: card1_h,
-            },
-        );
-
-        // Row 0: Toggle
-        row_label(surface, x, y, "就寝提醒", false);
-        ui::draw_toggle(
-            surface,
-            x + CARD_W - 16.0 - ui::TOGGLE_W,
-            y + (ROW_H - ui::TOGGLE_H) * 0.5,
-            self.settings_state.anim_bedtime_toggle,
-            self.settings_state.hovered == Some(Target::BedtimeToggle),
-            false,
-            accent,
-        );
-
-        // Row 1: Bedtime time stepper
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "就寝时间", !enabled);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H),
-            StepperId::BedtimeTime,
-            &cfg.format_time(),
-            false,
-            false,
-            !enabled,
-            accent,
-            true,
-        );
-
-        // Quick time chips
-        let chips_y = y + ROW_H * 2.0 + 2.0;
-        let chip_gap = 6.0;
-        let chip_w = (CARD_W - 32.0 - chip_gap * 4.0) / 5.0;
-        for (i, mins) in QUICK_BEDTIMES.into_iter().enumerate() {
-            let rect = RectF {
-                X: x + 16.0 + i as f32 * (chip_w + chip_gap),
-                Y: chips_y,
-                Width: chip_w,
-                Height: 26.0,
-            };
-            ui::draw_chip(
-                surface,
-                rect,
-                &format_clock_minutes(mins as i32),
-                cfg.minutes % 1440 == mins,
-                self.settings_state.hovered == Some(Target::QuickBedtime(mins)),
-                !enabled,
-                accent,
-                true,
-            );
-        }
-
-        // Concise schedule line
-        let bed_mins = (cfg.minutes % 1440) as i32;
-        let wind_str = format_clock_minutes(bed_mins - (WINDDOWN_SECS / 60) as i32);
-        let last_str = format_clock_minutes(bed_mins - (LAST_CALL_SECS / 60) as i32);
-        let schedule_str = format!("{wind_str} 收尾 · {last_str} 倒计时 · {} 提醒", cfg.format_time());
-        surface.text_aligned(
-            &schedule_str,
-            ui::FONT_UI,
-            12.0,
-            false,
-            RectF {
-                X: x + 16.0,
-                Y: chips_y + 30.0,
-                Width: CARD_W - 32.0,
-                Height: 20.0,
-            },
-            if enabled {
-                ui::TEXT_MUTED
-            } else {
-                ui::TEXT_DISABLED
-            },
-            StringAlignmentNear,
-        );
-
-        // Optional evening skip/resume row
-        if show_evening {
-            let evening_y = y + ROW_H * 2.0 + 60.0;
-            row_divider(surface, x, evening_y);
-            row_label(surface, x, evening_y, "今晚状态", false);
-            let status = if self.bedtime.skipped_tonight {
-                "已跳过"
-            } else {
-                "按时提醒"
-            };
-            surface.text_aligned(
-                status,
-                ui::FONT_UI,
-                12.5,
-                false,
-                RectF {
-                    X: x + 140.0,
-                    Y: evening_y,
-                    Width: CARD_W - 252.0,
-                    Height: ROW_H,
-                },
-                if self.bedtime.skipped_tonight {
-                    Palette::TWILIGHT.accent_text.argb(1.0)
-                } else {
-                    ui::TEXT_MUTED
-                },
-                StringAlignmentFar,
-            );
-            ui::draw_button(
-                surface,
-                RectF {
-                    X: x + CARD_W - 102.0,
-                    Y: evening_y + 8.0,
-                    Width: 86.0,
-                    Height: 28.0,
-                },
-                if self.bedtime.skipped_tonight {
-                    "恢复今晚"
-                } else {
-                    "跳过今晚"
-                },
-                ButtonStyle::Secondary,
-                self.settings_state.hovered == Some(Target::SkipOrResumeTonight),
-                self.settings_state.pressed == Some(Target::SkipOrResumeTonight),
-                false,
-            );
-        }
-
-        y += card1_h + 14.0;
-
-        // Section 2: 到点与延后
-        section_header(surface, x, y, "到点与延后");
-        y += 22.0;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: ROW_H * 3.0,
-            },
-        );
-
-        row_label(surface, x, y, "渐暗夜幕", !enabled);
-        ui::draw_toggle(
-            surface,
-            x + CARD_W - 16.0 - ui::TOGGLE_W,
-            y + (ROW_H - ui::TOGGLE_H) * 0.5,
-            self.settings_state.anim_veil_toggle,
-            self.settings_state.hovered == Some(Target::VeilToggle),
-            !enabled,
-            accent,
-        );
-
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "首次延后", !enabled);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H),
-            StepperId::FirstSnooze,
-            &format!("{} 分钟", cfg.first_snooze_mins),
-            cfg.first_snooze_mins <= 1,
-            cfg.first_snooze_mins >= 60,
-            !enabled,
-            accent,
-            false,
-        );
-
-        row_divider(surface, x, y + ROW_H * 2.0);
-        row_label(surface, x, y + ROW_H * 2.0, "再次延后", !enabled);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H * 2.0),
-            StepperId::RepeatSnooze,
-            &format!("{} 分钟", cfg.repeat_snooze_mins),
-            cfg.repeat_snooze_mins <= 1,
-            cfg.repeat_snooze_mins >= 60,
-            !enabled,
-            accent,
-            false,
-        );
-    }
-
-    fn paint_presence_tab(&self, surface: &Surface, x: f32, mut y: f32) {
-        let cfg = self.config.presence;
-        let accent = SettingsTab::Presence.accent();
-
-        // Section 1: 检测模式
-        section_header(surface, x, y, "检测模式");
-        y += 22.0;
-        let card1_h = ROW_H + 26.0;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: card1_h,
-            },
-        );
-        row_label(surface, x, y, "模式", false);
-        let hovered_seg = match self.settings_state.hovered {
-            Some(Target::AwayMode(i)) => Some(i),
-            _ => None,
-        };
-        ui::draw_segmented(
-            surface,
-            RectF {
-                X: x + CARD_W - 216.0,
-                Y: y + 7.0,
-                Width: 200.0,
-                Height: 30.0,
-            },
-            ["自动", "仅锁屏", "关闭"],
-            away_mode_index(cfg.mode),
-            self.settings_state.anim_away_seg,
-            hovered_seg,
-            false,
-            accent,
-        );
-
-        let desc = match cfg.mode {
-            AwayMode::Auto => "锁屏、熄屏、睡眠或无操作时暂停",
-            AwayMode::LockOnly => "仅在锁屏或睡眠时暂停",
-            AwayMode::Off => "始终连续计时",
-        };
-        surface.text_aligned(
-            desc,
-            ui::FONT_UI,
-            12.0,
-            false,
-            RectF {
-                X: x + 16.0,
-                Y: y + ROW_H - 2.0,
-                Width: CARD_W - 32.0,
-                Height: 20.0,
-            },
-            ui::TEXT_MUTED,
-            StringAlignmentNear,
-        );
-
-        y += card1_h + 14.0;
-
-        // Section 2: 无操作判定
-        let auto_only = cfg.mode == AwayMode::Auto;
-        section_header(surface, x, y, "无操作判定");
-        y += 22.0;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: ROW_H * 3.0,
-            },
-        );
-
-        row_label(surface, x, y, "无操作暂停", !auto_only);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y),
-            StepperId::IdlePause,
-            &format!("{} 分钟", cfg.idle_pause_mins),
-            cfg.idle_pause_mins <= 1,
-            cfg.idle_pause_mins >= 30,
-            !auto_only,
-            accent,
-            false,
-        );
-
-        row_divider(surface, x, y + ROW_H);
-        row_label(surface, x, y + ROW_H, "重置轮次", !auto_only);
-        self.paint_stepper(
-            surface,
-            stepper_rect(x, y + ROW_H),
-            StepperId::CycleReset,
-            &format!("{} 分钟", cfg.cycle_reset_mins),
-            cfg.cycle_reset_mins <= cfg.idle_pause_mins,
-            cfg.cycle_reset_mins >= 60,
-            !auto_only,
-            accent,
-            false,
-        );
-
-        row_divider(surface, x, y + ROW_H * 2.0);
-        row_label(surface, x, y + ROW_H * 2.0, "闲置提醒", !auto_only);
-        ui::draw_toggle(
-            surface,
-            x + CARD_W - 16.0 - ui::TOGGLE_W,
-            y + ROW_H * 2.0 + (ROW_H - ui::TOGGLE_H) * 0.5,
-            self.settings_state.anim_idle_nudge_toggle,
-            self.settings_state.hovered == Some(Target::IdleNudgeToggle),
-            !auto_only,
-            accent,
-        );
-    }
-
-    fn paint_general_tab(&self, surface: &Surface, x: f32, mut y: f32) {
-        let accent = SettingsTab::General.accent();
-
-        // Section 1: 系统
-        section_header(surface, x, y, "系统");
-        y += 22.0;
-        let autostart_err = self.settings_state.autostart_error.as_deref();
-        let autostart_err_h = if autostart_err.is_some() { 22.0 } else { 0.0 };
-        let card1_h = ROW_H * 2.0 + autostart_err_h;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: card1_h,
-            },
-        );
-
-        row_label(surface, x, y, "开机自启动", false);
-        match self.autostart {
-            StartupState::Loading => {
-                surface.text_aligned(
-                    "读取中…",
-                    ui::FONT_UI,
-                    12.5,
-                    false,
-                    RectF {
-                        X: x + 160.0,
-                        Y: y,
-                        Width: CARD_W - 176.0,
-                        Height: ROW_H,
-                    },
-                    ui::TEXT_MUTED,
-                    StringAlignmentFar,
-                );
-            }
-            StartupState::Applying => {
-                surface.text_aligned(
-                    "应用中…",
-                    ui::FONT_UI,
-                    12.5,
-                    false,
-                    RectF {
-                        X: x + 160.0,
-                        Y: y,
-                        Width: CARD_W - 176.0,
-                        Height: ROW_H,
-                    },
-                    Palette::BLUE.accent_text.argb(1.0),
-                    StringAlignmentFar,
-                );
-            }
-            StartupState::Ready(_) => {
-                ui::draw_toggle(
-                    surface,
-                    x + CARD_W - 16.0 - ui::TOGGLE_W,
-                    y + (ROW_H - ui::TOGGLE_H) * 0.5,
-                    self.settings_state.anim_autostart_toggle,
-                    self.settings_state.hovered == Some(Target::AutostartToggle),
-                    false,
-                    accent,
-                );
-            }
-            StartupState::Unavailable => {
-                surface.text_aligned(
-                    "不可用",
-                    ui::FONT_UI,
-                    12.5,
-                    false,
-                    RectF {
-                        X: x + 160.0,
-                        Y: y,
-                        Width: CARD_W - 246.0,
-                        Height: ROW_H,
-                    },
-                    0xffe8ba82,
-                    StringAlignmentFar,
-                );
-                ui::draw_button(
-                    surface,
-                    RectF {
-                        X: x + CARD_W - 76.0,
-                        Y: y + 8.0,
-                        Width: 60.0,
-                        Height: 28.0,
-                    },
-                    "重试",
-                    ButtonStyle::Secondary,
-                    self.settings_state.hovered == Some(Target::AutostartRetry),
-                    self.settings_state.pressed == Some(Target::AutostartRetry),
-                    false,
-                );
-            }
-        }
-        if let Some(err) = autostart_err {
-            surface.text_aligned(
-                err,
-                ui::FONT_UI,
-                12.0,
-                false,
-                RectF {
-                    X: x + 16.0,
-                    Y: y + ROW_H - 4.0,
-                    Width: CARD_W - 32.0,
-                    Height: 20.0,
-                },
-                0xfff0c48a,
-                StringAlignmentNear,
-            );
-        }
-
-        let dock_y = y + ROW_H + autostart_err_h;
-        row_divider(surface, x, dock_y);
-        row_label(surface, x, dock_y, "胶囊位置", false);
-        surface.text_aligned(
-            edge_label(self.edge),
-            ui::FONT_UI,
-            12.5,
-            false,
-            RectF {
-                X: x + 160.0,
-                Y: dock_y,
-                Width: CARD_W - 266.0,
-                Height: ROW_H,
-            },
-            ui::TEXT_MUTED,
-            StringAlignmentFar,
-        );
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 96.0,
-                Y: dock_y + 8.0,
-                Width: 80.0,
-                Height: 28.0,
-            },
-            "重置位置",
-            ButtonStyle::Secondary,
-            self.settings_state.hovered == Some(Target::ResetPosition),
-            self.settings_state.pressed == Some(Target::ResetPosition),
-            false,
-        );
-
-        y += card1_h + 14.0;
-
-        // Section 2: 应用
-        section_header(surface, x, y, "应用");
-        y += 22.0;
-        let inline_update_err = self.settings_state.update_error.as_deref().or_else(|| {
-            match self.update_state {
-                UpdateState::CheckFailed(msg) | UpdateState::UpdateFailed(_, msg) => Some(msg.as_str()),
-                _ => None,
-            }
-        });
-        let update_err_h = if inline_update_err.is_some() { 22.0 } else { 0.0 };
-        let card2_h = ROW_H * 3.0 + update_err_h;
-        ui::draw_group_card(
-            surface,
-            RectF {
-                X: x,
-                Y: y,
-                Width: CARD_W,
-                Height: card2_h,
-            },
-        );
-
-        // Row 0: Version & update
-        row_label(surface, x, y, "版本", false);
-        let (status_text, status_color, btn_label, btn_w, btn_style, btn_disabled) =
-            match self.update_state {
-                UpdateState::Idle | UpdateState::UpToDate { manual: false } => (
-                    format!("v{CURRENT_VERSION}"),
-                    ui::TEXT_MUTED,
-                    "检查更新".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    false,
-                ),
-                UpdateState::Checking { .. } => (
-                    format!("v{CURRENT_VERSION} · 检查中…"),
-                    ui::TEXT_MUTED,
-                    "检查中…".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    true,
-                ),
-                UpdateState::UpToDate { manual: true } => (
-                    format!("v{CURRENT_VERSION} · 已是最新"),
-                    Palette::BLUE.accent_text.argb(0.95),
-                    "检查更新".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    false,
-                ),
-                UpdateState::Available(info) => (
-                    format!("v{CURRENT_VERSION}"),
-                    ui::TEXT_MUTED,
-                    format!("更新到 v{}", info.version),
-                    106.0,
-                    ButtonStyle::Accent(accent),
-                    false,
-                ),
-                UpdateState::Updating(ver) => (
-                    format!("正在下载 v{ver}…"),
-                    Palette::BLUE.accent_text.argb(0.95),
-                    "下载中…".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    true,
-                ),
-                UpdateState::ReadyToRestart(_) => (
-                    "正在重启…".to_owned(),
-                    Palette::BLUE.accent_text.argb(1.0),
-                    "重启中…".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    true,
-                ),
-                UpdateState::NoRelease => (
-                    format!("v{CURRENT_VERSION} · 暂无发布"),
-                    ui::TEXT_MUTED,
-                    "检查更新".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    false,
-                ),
-                UpdateState::CheckFailed(_) => (
-                    format!("v{CURRENT_VERSION} · 检查失败"),
-                    0xffe8ba82,
-                    "重试".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    false,
-                ),
-                UpdateState::UpdateFailed(info, _) => (
-                    format!("v{} 更新失败", info.version),
-                    0xffe8ba82,
-                    "重试更新".to_owned(),
-                    84.0,
-                    ButtonStyle::Secondary,
-                    false,
-                ),
-            };
-        surface.text_aligned(
-            &status_text,
-            ui::FONT_UI,
-            12.5,
-            false,
-            RectF {
-                X: x + 110.0,
-                Y: y,
-                Width: CARD_W - 136.0 - btn_w,
-                Height: ROW_H,
-            },
-            status_color,
-            StringAlignmentFar,
-        );
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 16.0 - btn_w,
-                Y: y + 8.0,
-                Width: btn_w,
-                Height: 28.0,
-            },
-            &btn_label,
-            btn_style,
-            self.settings_state.hovered == Some(Target::UpdateAction),
-            self.settings_state.pressed == Some(Target::UpdateAction),
-            btn_disabled,
-        );
-        if let Some(err) = inline_update_err {
-            surface.text_aligned(
-                err,
-                ui::FONT_UI,
-                12.0,
-                false,
-                RectF {
-                    X: x + 16.0,
-                    Y: y + ROW_H - 4.0,
-                    Width: CARD_W - 32.0,
-                    Height: 20.0,
-                },
-                0xfff0c48a,
-                StringAlignmentNear,
-            );
-        }
-
-        // Row 1: Config file
-        let cfg_y = y + ROW_H + update_err_h;
-        row_divider(surface, x, cfg_y);
-        row_label(surface, x, cfg_y, "配置文件", false);
-        surface.text_aligned(
-            "config.ini",
-            ui::FONT_NUM,
-            12.5,
-            false,
-            RectF {
-                X: x + 160.0,
-                Y: cfg_y,
-                Width: CARD_W - 266.0,
-                Height: ROW_H,
-            },
-            ui::TEXT_MUTED,
-            StringAlignmentFar,
-        );
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 96.0,
-                Y: cfg_y + 8.0,
-                Width: 80.0,
-                Height: 28.0,
-            },
-            "打开目录",
-            ButtonStyle::Secondary,
-            self.settings_state.hovered == Some(Target::OpenConfigDir),
-            self.settings_state.pressed == Some(Target::OpenConfigDir),
-            false,
-        );
-
-        // Row 2: Reset defaults
-        let reset_y = cfg_y + ROW_H;
-        row_divider(surface, x, reset_y);
-        row_label(surface, x, reset_y, "重置设置", false);
-        let confirming = self
-            .settings_state
-            .reset_confirm_until
-            .is_some_and(|until| self.tick_now < until);
-        let reset_w = if confirming { 94.0 } else { 84.0 };
-        ui::draw_button(
-            surface,
-            RectF {
-                X: x + CARD_W - 16.0 - reset_w,
-                Y: reset_y + 8.0,
-                Width: reset_w,
-                Height: 28.0,
-            },
-            if confirming { "确认恢复？" } else { "恢复默认" },
-            if confirming {
-                ButtonStyle::Danger
-            } else {
-                ButtonStyle::Secondary
-            },
-            self.settings_state.hovered == Some(Target::ResetDefaults),
-            self.settings_state.pressed == Some(Target::ResetDefaults),
-            false,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_stepper(
-        &self,
-        surface: &Surface,
-        rect: RectF,
-        id: StepperId,
-        text: &str,
-        minus_disabled: bool,
-        plus_disabled: bool,
-        disabled: bool,
-        accent: Rgb,
-        numeric: bool,
-    ) {
-        ui::draw_stepper(
-            surface,
-            rect,
-            text,
-            self.settings_state.hovered == Some(Target::Stepper(id, -1)),
-            self.settings_state.hovered == Some(Target::Stepper(id, 1)),
-            self.settings_state.pressed == Some(Target::Stepper(id, -1)),
-            self.settings_state.pressed == Some(Target::Stepper(id, 1)),
-            minus_disabled,
-            plus_disabled,
-            disabled,
-            accent,
-            numeric,
-        );
-    }
+    next.normalize();
+    next
 }
 
 impl App {
     fn apply_settings_config(&mut self, next: AppConfig) {
-        match self.apply_config(next) {
-            Ok(()) => self.settings_state.save_error = None,
-            Err(err) => self.settings_state.save_error = Some(err),
-        }
-    }
-
-    fn step_setting(&mut self, id: StepperId, dir: i32, fine: bool) {
-        let mut next = self.config;
-        match id {
-            StepperId::WorkMins => {
-                let delta = if fine { 1 } else { 5 } * dir;
-                let v = (next.focus.work_mins as i32 + delta).clamp(5, 120) as u32;
-                next.focus.work_mins = v;
-            }
-            StepperId::BonusMins => {
-                let max_b = 15.min(next.focus.work_mins.saturating_sub(1)) as i32;
-                next.focus.bonus_mins = (next.focus.bonus_mins as i32 + dir).clamp(0, max_b) as u32;
-            }
-            StepperId::ShortRestSecs => {
-                let cur = next.focus.short_rest_secs as i32;
-                let step = if fine {
-                    10
-                } else if cur > 60 || (cur == 60 && dir > 0) {
-                    30
-                } else {
-                    10
-                };
-                next.focus.short_rest_secs = (cur + dir * step).clamp(10, 600) as u32;
-            }
-            StepperId::LongRestMins => {
-                let cur = next.focus.long_rest_mins as i32;
-                let step = if fine || (cur < 15 || (cur == 15 && dir < 0)) {
-                    1
-                } else {
-                    5
-                };
-                next.focus.long_rest_mins = (cur + dir * step).clamp(1, 60) as u32;
-            }
-            StepperId::LongRestInterval => {
-                next.focus.long_rest_interval =
-                    (next.focus.long_rest_interval as i32 + dir).clamp(1, 8) as u32;
-            }
-            StepperId::BedtimeTime => {
-                if !next.bedtime.enabled {
-                    return;
-                }
-                let step = if fine { 5 } else { STEP_MINUTES };
-                next.bedtime.step_minutes(dir * step);
-            }
-            StepperId::FirstSnooze => {
-                if !next.bedtime.enabled {
-                    return;
-                }
-                let step = if fine { 1 } else { 5 };
-                next.bedtime.first_snooze_mins =
-                    (next.bedtime.first_snooze_mins as i32 + dir * step).clamp(1, 60) as u32;
-            }
-            StepperId::RepeatSnooze => {
-                if !next.bedtime.enabled {
-                    return;
-                }
-                let step = if fine { 1 } else { 5 };
-                next.bedtime.repeat_snooze_mins =
-                    (next.bedtime.repeat_snooze_mins as i32 + dir * step).clamp(1, 60) as u32;
-            }
-            StepperId::IdlePause => {
-                if next.presence.mode != AwayMode::Auto {
-                    return;
-                }
-                next.presence.idle_pause_mins =
-                    (next.presence.idle_pause_mins as i32 + dir).clamp(1, 30) as u32;
-            }
-            StepperId::CycleReset => {
-                if next.presence.mode != AwayMode::Auto {
-                    return;
-                }
-                let cur = next.presence.cycle_reset_mins as i32;
-                let min_v = next.presence.idle_pause_mins as i32;
-                let step = if fine || cur < 15 || (cur == 15 && dir < 0) {
-                    1
-                } else {
-                    5
-                };
-                next.presence.cycle_reset_mins = (cur + dir * step).clamp(min_v, 60) as u32;
-            }
-        }
-        next.normalize();
-        if next != self.config {
-            self.apply_settings_config(next);
-        }
-    }
-
-    fn update_slider_from_x(&mut self, x: f32) {
-        let rect = self.settings_state.slider_rect;
-        let pad = 7.0;
-        let track_x = rect.X + pad;
-        let track_w = (rect.Width - pad * 2.0).max(1.0);
-        let ratio = ((x - track_x) / track_w).clamp(0.0, 1.0);
-        let volume = (ratio * 100.0).round() as u8;
-        if self.settings_state.draft_volume != Some(volume) {
-            self.settings_state.draft_volume = Some(volume);
-            self.sound.set_config(self.config.cues.sound_enabled, volume);
-        }
-    }
-
-    fn commit_draft_volume(&mut self) {
-        if let Some(volume) = self.settings_state.draft_volume.take() {
-            if volume != self.config.cues.sound_volume {
-                let mut next = self.config;
-                next.cues.sound_volume = volume;
-                if let Err(err) = self.apply_config(next) {
-                    self.settings_state.save_error = Some(err);
-                    self.sound.set_config(
-                        self.config.cues.sound_enabled,
-                        self.config.cues.sound_volume,
-                    );
-                } else {
-                    self.settings_state.save_error = None;
-                }
-            } else {
-                self.sound
-                    .set_config(self.config.cues.sound_enabled, self.config.cues.sound_volume);
-            }
+        self.settings_state.save_error = None;
+        if let Err(err) = self.apply_config(next) {
+            self.settings_state.save_error = Some(err);
         }
     }
 
@@ -2810,8 +2164,7 @@ impl App {
             Target::Close => self.hide_settings(),
             Target::Tab(tab) => {
                 self.cancel_settings_interaction();
-                self.settings_state.wheel_accum = 0;
-                self.settings_state.wheel_target = None;
+                self.settings_state.reset_wheel();
                 if self.settings_state.tab != tab {
                     self.settings_state.tab = tab;
                     self.settings_state.scroll_y = 0.0;
@@ -2902,19 +2255,15 @@ impl App {
                     self.settings_state.save_error = None;
                 }
             }
-            Target::UpdateAction => {
+            Target::UpdateCheck => {
                 self.settings_state.update_error = None;
-                match self.updater.state() {
-                    UpdateState::Available(_) | UpdateState::UpdateFailed(_, _) => {
-                        self.updater.install();
-                    }
-                    UpdateState::Idle
-                    | UpdateState::UpToDate { .. }
-                    | UpdateState::NoRelease
-                    | UpdateState::CheckFailed(_) => {
-                        self.updater.check(true);
-                    }
-                    _ => (),
+                self.updater.check(true);
+            }
+            Target::UpdateInstall(version) => {
+                if matches!(self.updater.state(), UpdateState::Available(info) | UpdateState::UpdateFailed(info, _) if info.version == version)
+                {
+                    self.settings_state.update_error = None;
+                    self.updater.install();
                 }
             }
             Target::OpenConfigDir => match AppConfig::default_path() {
@@ -2964,285 +2313,376 @@ impl App {
             return;
         }
         let tick_now = now();
+        let captured = self.settings_state.capturing();
+        let draft = self.settings_state.draft_volume;
+        let action = self.settings_state.dispatch(message, self.config, tick_now);
+        self.sync_settings_capture(captured);
+
+        if message.message == WM_MOUSEMOVE && !self.settings_state.capturing() {
+            self.set_settings_cursor();
+            unsafe {
+                TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.settings,
+                    dwHoverTime: 0,
+                });
+            }
+        }
+        match action {
+            SettingsAction::Ignore => return,
+            SettingsAction::MoveWindow => {
+                if let (Some(surface), Some(pos)) =
+                    (&self.settings_state.surface, self.settings_state.position)
+                {
+                    surface.present(self.settings, pos.x, pos.y);
+                }
+                return;
+            }
+            SettingsAction::Layout => self.layout_settings(),
+            SettingsAction::Save(next) => self.save_settings_edit(next, tick_now),
+            SettingsAction::Activate(target) => {
+                self.activate_settings_target(target, tick_now);
+                self.draw_settings(tick_now);
+            }
+            SettingsAction::Redraw => self.draw_settings(tick_now),
+        }
+        self.sync_settings_preview(draft);
+        self.update_timer_cadence();
+    }
+
+    fn save_settings_edit(&mut self, next: AppConfig, tick_now: u64) {
+        // apply_config redraws the settings window on success.
+        self.apply_settings_config(next);
+        if self.settings_state.save_error.is_some() {
+            self.draw_settings(tick_now);
+        } else if let Some(Target::Stepper(id, dir)) = self.settings_state.hovered
+            && stepped_config(next, id, dir, false) == next
+        {
+            // The end stop just became disabled without a mouse-move message.
+            self.settings_state.hovered = None;
+            self.set_settings_cursor();
+        }
+    }
+
+    fn set_settings_cursor(&self) {
+        unsafe {
+            SetCursor(LoadCursorW(
+                null_mut(),
+                if self.settings_state.clickable() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                },
+            ));
+        }
+    }
+
+    fn sync_settings_capture(&self, captured: bool) {
+        let state = &self.settings_state;
+        if captured != state.capturing() {
+            unsafe {
+                if state.capturing() {
+                    SetCapture(self.settings);
+                } else if GetCapture() == self.settings {
+                    ReleaseCapture();
+                }
+            }
+        }
+    }
+
+    fn sync_settings_preview(&self, previous: Option<u8>) {
+        let state = &self.settings_state;
+        if previous != state.draft_volume {
+            self.sound
+                .set_config(self.config.cues.sound_enabled, state.volume(self.config));
+        }
+    }
+}
+
+// One message can request at most one persisted edit. OS capture and audio preview
+// follow the interaction state; neither is needed to dispatch input.
+#[derive(Debug, PartialEq, Eq)]
+enum SettingsAction {
+    Ignore,
+    Redraw,
+    MoveWindow,
+    Layout,
+    Activate(Target),
+    Save(AppConfig),
+}
+
+impl SettingsState {
+    fn capturing(&self) -> bool {
+        self.pressed.is_some() || self.window_drag.is_some()
+    }
+
+    fn clickable(&self) -> bool {
+        self.hovered
+            .is_some_and(|t| !matches!(t, Target::StepperBody(_)))
+    }
+
+    fn clear_press(&mut self) {
+        self.hold = None;
+        self.pressed = None;
+        self.window_drag = None;
+        self.draft_volume = None;
+    }
+
+    fn volume(&self, config: AppConfig) -> u8 {
+        self.draft_volume.unwrap_or(config.cues.sound_volume)
+    }
+
+    fn drag_slider(&mut self, x: f32) {
+        if let Some(rect) = self.page.items.iter().find_map(|item| match item {
+            PageItem::Slider { rect, .. } => Some(*rect),
+            _ => None,
+        }) {
+            let (start, width) = ui::slider_track(rect);
+            self.draft_volume = Some((((x - start) / width).clamp(0.0, 1.0) * 100.0).round() as u8);
+        }
+    }
+
+    fn presented_origin(&self) -> POINT {
+        let mut pos = self.position.unwrap_or_default();
+        let t = ease_out_cubic(self.open_alpha);
+        pos.y += ((1.0 - t) * 6.0 * self.scale).round() as i32;
+        pos
+    }
+
+    fn screen_to_logical(&self, x: i32, y: i32) -> (f32, f32) {
+        let pos = self.presented_origin();
+        (
+            (x - pos.x) as f32 / self.scale,
+            (y - pos.y) as f32 / self.scale,
+        )
+    }
+
+    fn repeat(&mut self, config: AppConfig, tick_now: u64, point: POINT) -> SettingsAction {
+        let Some(hold) = self.hold else {
+            return SettingsAction::Ignore;
+        };
+        let (x, y) = self.screen_to_logical(point.x, point.y);
+        self.hovered = self.hit_at(x, y);
+        if self.hovered != Some(Target::Stepper(hold.id, hold.dir)) {
+            self.clear_press();
+            return SettingsAction::Redraw;
+        }
+        if tick_now < hold.next_tick {
+            return SettingsAction::Ignore;
+        }
+        self.hold = Some(StepperHold {
+            next_tick: tick_now + HOLD_REPEAT_TICKS,
+            ..hold
+        });
+        self.last_activity = Some(tick_now);
+        SettingsAction::Save(stepped_config(config, hold.id, hold.dir, false))
+    }
+
+    fn reset_wheel(&mut self) {
+        self.wheel_target = None;
+        self.wheel_accum = 0;
+        self.page_wheel = None;
+    }
+
+    fn wheel(
+        &mut self,
+        config: AppConfig,
+        tick_now: u64,
+        sx: i32,
+        sy: i32,
+        delta: i32,
+    ) -> SettingsAction {
+        if delta == 0 || self.draft_volume.is_some() {
+            return SettingsAction::Ignore;
+        }
+        let (x, y) = self.screen_to_logical(sx, sy);
+        // A row moving under a stationary pointer is not a change of wheel intent.
+        let scrolling = (self.scroll_target - self.scroll_y).abs() > 0.004
+            || self
+                .page_wheel
+                .is_some_and(|(px, py, until)| (px, py) == (sx, sy) && tick_now < until);
+        let target = match self.hit_at(x, y) {
+            Some(Target::Stepper(id, _) | Target::StepperBody(id)) if !scrolling => {
+                Target::StepperBody(id)
+            }
+            Some(Target::VolumeSlider) if !scrolling => Target::VolumeSlider,
+            _ => {
+                self.reset_wheel();
+                let max = self.max_scroll();
+                if max <= 0.5 {
+                    return SettingsAction::Ignore;
+                }
+                self.page_wheel = Some((sx, sy, tick_now + SCROLL_LOCK_TICKS));
+                self.scroll_target = (self.scroll_target
+                    - delta as f32 / WHEEL_NOTCH as f32 * ROW_H)
+                    .clamp(0.0, max);
+                return SettingsAction::Redraw;
+            }
+        };
+        self.page_wheel = None;
+        if self.wheel_target != Some(target) {
+            self.wheel_target = Some(target);
+            self.wheel_accum = 0;
+        }
+        let notches = consume_wheel_notches(&mut self.wheel_accum, delta);
+        if notches == 0 {
+            return SettingsAction::Ignore;
+        }
+        let next = if let Target::StepperBody(id) = target {
+            stepped_config(config, id, notches, true)
+        } else {
+            let mut next = config;
+            next.cues.sound_volume =
+                (config.cues.sound_volume as i32 + notches * 5).clamp(0, 100) as u8;
+            next
+        };
+        if next == config {
+            SettingsAction::Ignore
+        } else {
+            SettingsAction::Save(next)
+        }
+    }
+
+    fn dispatch(&mut self, message: &MSG, config: AppConfig, tick_now: u64) -> SettingsAction {
+        use SettingsAction::*;
         if matches!(
             message.message,
             WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
         ) {
-            self.settings_state.last_activity = Some(tick_now);
+            self.last_activity = Some(tick_now);
         }
-
-        let scale = self.settings_state.scale;
-        let client_xy = || {
-            let x = (message.lParam as u16 as i16) as f32 / scale;
-            let y = ((message.lParam >> 16) as u16 as i16) as f32 / scale;
-            (x, y)
-        };
-
+        let px = message.lParam as i16 as i32;
+        let py = (message.lParam >> 16) as i16 as i32;
+        let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
+        let key = message.wParam as u16;
+        if message.message == CLOSE || (message.message == WM_KEYDOWN && key == VK_ESCAPE) {
+            self.clear_press();
+            return Activate(Target::Close);
+        }
         match message.message {
-            CLOSE => self.hide_settings(),
-            LAYOUT => {
-                if self.settings_state.window_drag.is_none() {
-                    self.layout_settings();
-                }
-            }
+            LAYOUT if self.window_drag.is_none() => Layout,
             WM_LBUTTONDOWN => {
-                let (x, y) = client_xy();
-                if let Some(target) = self.settings_hit_at(x, y, tick_now) {
-                    match target {
-                        Target::Stepper(id, dir) => {
-                            self.settings_state.pressed = Some(target);
-                            self.step_setting(id, dir, false);
-                            self.settings_state.hold = Some(StepperHold {
-                                id,
-                                dir,
-                                next_tick: tick_now + HOLD_INITIAL_TICKS,
-                            });
-                            unsafe { SetCapture(self.settings) };
-                        }
-                        Target::VolumeSlider => {
-                            self.settings_state.slider_dragging = true;
-                            self.settings_state.pressed = Some(target);
-                            self.update_slider_from_x(x);
-                            unsafe { SetCapture(self.settings) };
-                        }
-                        Target::StepperBody(_) => (),
-                        _ => {
-                            self.settings_state.pressed = Some(target);
-                            unsafe { SetCapture(self.settings) };
-                        }
+                let Some(target) = self.hit_at(x, y) else {
+                    if self.can_drag_window(x, y) {
+                        self.window_drag = Some(WindowDrag {
+                            start_cursor: message.pt,
+                            start_origin: self.position.unwrap_or_default(),
+                        });
                     }
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                } else if self.settings_can_drag_window(x, y) {
-                    let mut cursor = POINT::default();
-                    unsafe {
-                        win(GetCursorPos(&mut cursor));
-                        SetCapture(self.settings);
+                    return Ignore;
+                };
+                if matches!(target, Target::StepperBody(_)) {
+                    return Ignore;
+                }
+                self.pressed = Some(target);
+                match target {
+                    Target::Stepper(id, dir) => {
+                        self.hold = Some(StepperHold {
+                            id,
+                            dir,
+                            next_tick: tick_now + HOLD_INITIAL_TICKS,
+                        });
+                        Save(stepped_config(config, id, dir, false))
                     }
-                    self.settings_state.window_drag = Some(WindowDrag {
-                        start_cursor: cursor,
-                        start_origin: self.settings_state.position.unwrap_or_default(),
-                    });
+                    Target::VolumeSlider => {
+                        self.reset_wheel();
+                        self.drag_slider(x);
+                        Redraw
+                    }
+                    _ => Redraw,
                 }
             }
             WM_MOUSEMOVE => {
-                let (x, y) = client_xy();
-                if let Some(drag) = self.settings_state.window_drag {
-                    if message.wParam & MK_LBUTTON as usize == 0 {
-                        self.cancel_settings_interaction();
-                        return;
-                    }
-                    let mut cursor = POINT::default();
-                    unsafe {
-                        win(GetCursorPos(&mut cursor));
-                    }
-                    let next_pos = POINT {
-                        x: drag.start_origin.x + (cursor.x - drag.start_cursor.x),
-                        y: drag.start_origin.y + (cursor.y - drag.start_cursor.y),
-                    };
-                    self.settings_state.position = Some(next_pos);
-                    if let Some(surface) = self.settings_state.surface.as_ref() {
-                        surface.present(self.settings, next_pos.x, next_pos.y);
-                    }
-                    return;
-                }
-                if self.settings_state.slider_dragging {
-                    if message.wParam & MK_LBUTTON as usize == 0 {
-                        self.cancel_settings_interaction();
-                        self.draw_settings(tick_now);
-                        return;
-                    }
-                    self.update_slider_from_x(x);
-                    self.draw_settings(tick_now);
-                    return;
-                }
-                if message.wParam & MK_LBUTTON as usize == 0
-                    && (self.settings_state.pressed.is_some() || self.settings_state.hold.is_some())
+                let origin = self.presented_origin();
+                if self
+                    .page_wheel
+                    .is_some_and(|(sx, sy, _)| (sx, sy) != (px + origin.x, py + origin.y))
                 {
-                    self.cancel_settings_interaction();
+                    self.page_wheel = None;
                 }
-
-                let hovered = self.settings_hit_at(x, y, tick_now);
-                if let Some(hold) = self.settings_state.hold
-                    && hovered != Some(Target::Stepper(hold.id, hold.dir))
-                {
-                    self.settings_state.hold = None;
-                    self.settings_state.pressed = None;
-                    unsafe {
-                        if GetCapture() == self.settings {
-                            ReleaseCapture();
-                        }
-                    }
-                    self.update_timer_cadence();
+                if message.wParam & MK_LBUTTON as usize == 0 && self.capturing() {
+                    let dragging = self.window_drag.is_some();
+                    self.clear_press();
+                    return if dragging { Layout } else { Redraw };
                 }
-                let clickable = hovered.is_some_and(|t| !matches!(t, Target::StepperBody(_)));
-                unsafe {
-                    SetCursor(LoadCursorW(
-                        null_mut(),
-                        if clickable { IDC_HAND } else { IDC_ARROW },
-                    ));
-                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: self.settings,
-                        dwHoverTime: 0,
+                if let Some(drag) = self.window_drag {
+                    self.position = Some(POINT {
+                        x: drag.start_origin.x + message.pt.x - drag.start_cursor.x,
+                        y: drag.start_origin.y + message.pt.y - drag.start_cursor.y,
                     });
+                    return MoveWindow;
                 }
-                if self.settings_state.hovered != hovered {
-                    self.settings_state.hovered = hovered;
-                    self.draw_settings(tick_now);
+                if self.draft_volume.is_some() {
+                    self.drag_slider(x);
+                    return Redraw;
+                }
+                let previous = self.hovered;
+                self.hovered = self.hit_at(x, y);
+                if self.hold.is_some() && self.hovered != self.pressed {
+                    self.clear_press();
+                    return Redraw;
+                }
+                if previous != self.hovered {
+                    Redraw
+                } else {
+                    Ignore
                 }
             }
             WM_LBUTTONUP => {
-                let (x, y) = client_xy();
-                if self.settings_state.window_drag.take().is_some() {
-                    unsafe {
-                        if GetCapture() == self.settings {
-                            ReleaseCapture();
-                        }
+                let dragging = self.window_drag.is_some();
+                let pressed = self.pressed;
+                let volume = self.draft_volume;
+                let held = self.hold.is_some();
+                self.clear_press();
+                if dragging {
+                    return Layout;
+                }
+                self.hovered = self.hit_at(x, y);
+                if let Some(volume) = volume {
+                    if volume != config.cues.sound_volume {
+                        let mut next = config;
+                        next.cues.sound_volume = volume;
+                        return Save(next);
                     }
-                    self.layout_settings();
-                    return;
+                } else if !held && let Some(target) = pressed.filter(|&p| self.hovered == Some(p)) {
+                    return Activate(target);
                 }
-                if self.settings_state.slider_dragging {
-                    self.settings_state.slider_dragging = false;
-                    self.settings_state.pressed = None;
-                    unsafe {
-                        if GetCapture() == self.settings {
-                            ReleaseCapture();
-                        }
-                    }
-                    self.commit_draft_volume();
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                    return;
-                }
-                let had_hold = self.settings_state.hold.take().is_some();
-                let pressed = self.settings_state.pressed.take();
-                unsafe {
-                    if GetCapture() == self.settings {
-                        ReleaseCapture();
-                    }
-                }
-                let hovered = self.settings_hit_at(x, y, tick_now);
-                self.settings_state.hovered = hovered;
-                if !had_hold
-                    && let Some(target) = pressed.filter(|&p| hovered == Some(p))
-                {
-                    self.activate_settings_target(target, tick_now);
-                }
-                if self.settings_state.shown {
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                }
+                Redraw
             }
-            WM_MOUSEWHEEL => {
-                let delta = ((message.wParam >> 16) as u16 as i16) as i32;
-                if delta == 0 {
-                    return;
-                }
-                let pos = self.settings_state.position.unwrap_or_default();
-                let screen_x = (message.lParam as u16 as i16) as i32;
-                let screen_y = ((message.lParam >> 16) as u16 as i16) as i32;
-                let x = (screen_x - pos.x) as f32 / scale;
-                let y = (screen_y - pos.y) as f32 / scale;
-                match self.settings_hit_at(x, y, tick_now) {
-                    Some(Target::Stepper(id, _) | Target::StepperBody(id)) => {
-                        let norm = Some(Target::StepperBody(id));
-                        if self.settings_state.wheel_target != norm {
-                            self.settings_state.wheel_target = norm;
-                            self.settings_state.wheel_accum = 0;
-                        }
-                        let notches = consume_wheel_notches(&mut self.settings_state.wheel_accum, delta);
-                        if notches != 0 {
-                            let dir = notches.signum();
-                            for _ in 0..notches.abs() {
-                                self.step_setting(id, dir, true);
-                            }
-                            self.draw_settings(tick_now);
-                            self.update_timer_cadence();
-                        }
-                    }
-                    Some(Target::VolumeSlider) if self.config.cues.sound_enabled => {
-                        let norm = Some(Target::VolumeSlider);
-                        if self.settings_state.wheel_target != norm {
-                            self.settings_state.wheel_target = norm;
-                            self.settings_state.wheel_accum = 0;
-                        }
-                        let notches = consume_wheel_notches(&mut self.settings_state.wheel_accum, delta);
-                        if notches != 0 {
-                            let mut next = self.config;
-                            next.cues.sound_volume = (next.cues.sound_volume as i32 + notches * 5)
-                                .clamp(0, 100)
-                                as u8;
-                            self.apply_settings_config(next);
-                            self.draw_settings(tick_now);
-                            self.update_timer_cadence();
-                        }
-                    }
-                    _ => {
-                        self.settings_state.wheel_target = None;
-                        self.settings_state.wheel_accum = 0;
-                        let max = self.settings_state.max_scroll();
-                        if max > 0.5 {
-                            self.settings_state.scroll_target = (self.settings_state.scroll_target
-                                - (delta as f32 / WHEEL_NOTCH as f32) * 44.0)
-                                .clamp(0.0, max);
-                            self.draw_settings(tick_now);
-                            self.update_timer_cadence();
-                        }
-                    }
-                }
-            }
+            WM_MOUSEWHEEL => self.wheel(
+                config,
+                tick_now,
+                px,
+                py,
+                (message.wParam >> 16) as i16 as i32,
+            ),
             WM_MOUSELEAVE => {
-                self.settings_state.wheel_accum = 0;
-                self.settings_state.wheel_target = None;
-                if self.settings_state.hovered.take().is_some() {
-                    self.draw_settings(tick_now);
+                self.reset_wheel();
+                if self.hovered.take().is_some() {
+                    Redraw
+                } else {
+                    Ignore
                 }
             }
-            BLUR => {
-                let had_active = self.settings_state.window_drag.is_some()
-                    || self.settings_state.slider_dragging
-                    || self.settings_state.hold.is_some()
-                    || self.settings_state.pressed.is_some();
-                if had_active {
-                    self.cancel_settings_interaction();
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                }
+            BLUR | CANCEL_DRAG if self.capturing() => {
+                let dragging = self.window_drag.is_some();
+                self.clear_press();
+                if dragging { Layout } else { Redraw }
             }
-            WM_KEYDOWN => match message.wParam as u16 {
-                VK_ESCAPE => self.hide_settings(),
-                VK_UP | VK_DOWN => {
-                    let down = message.wParam as u16 == VK_DOWN;
-                    let idx = self.settings_state.tab.index();
-                    let next_idx = if down {
-                        (idx + 1) % SettingsTab::ALL.len()
-                    } else {
-                        (idx + SettingsTab::ALL.len() - 1) % SettingsTab::ALL.len()
-                    };
-                    self.activate_settings_target(
-                        Target::Tab(SettingsTab::ALL[next_idx]),
-                        tick_now,
-                    );
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                }
-                key @ (0x31..=0x35) => {
-                    let idx = (key - 0x31) as usize;
-                    self.activate_settings_target(Target::Tab(SettingsTab::ALL[idx]), tick_now);
-                    self.draw_settings(tick_now);
-                    self.update_timer_cadence();
-                }
-                _ => (),
-            },
-            CANCEL_DRAG => {
-                self.cancel_settings_interaction();
-                self.draw_settings(tick_now);
-                self.update_timer_cadence();
+            WM_KEYDOWN => {
+                let idx = self.tab.index();
+                let count = SettingsTab::ALL.len();
+                let next = match key {
+                    VK_DOWN => (idx + 1) % count,
+                    VK_UP => (idx + count - 1) % count,
+                    0x31..=0x35 => (key - 0x31) as usize,
+                    _ => return Ignore,
+                };
+                self.clear_press();
+                Activate(Target::Tab(SettingsTab::ALL[next]))
             }
-            _ => (),
+            _ => Ignore,
         }
     }
 }
@@ -3254,6 +2694,288 @@ mod legibility;
 mod tests {
     use super::*;
     use crate::native::gdi::GdiPlus;
+
+    use crate::{bedtime::LocalClock, updater::ReleaseInfo};
+    use SettingsAction::*;
+
+    fn layout(state: &mut SettingsState, config: AppConfig, update: &UpdateState, hour: u32) {
+        let clock = LocalClock {
+            year: 2026,
+            month: 12,
+            day: 4,
+            hour,
+            minute: 30,
+            second: 0,
+        };
+        state.page = SettingsPaintCtx {
+            settings_state: state,
+            config,
+            bedtime: config.bedtime.evaluate(clock),
+            visual_cue_level: config.cues.visual_cue_mode.resolve(false),
+            autostart: StartupState::Ready(true),
+            update_state: update,
+            edge: Edge::Right,
+            tick_now: 1,
+        }
+        .page_layout();
+        state.clamp_scroll();
+    }
+
+    fn page(tab: SettingsTab, config: AppConfig) -> SettingsState {
+        let mut state = SettingsState {
+            tab,
+            shown: true,
+            open_alpha: 1.0,
+            ..Default::default()
+        };
+        layout(&mut state, config, &UpdateState::Idle, 15);
+        state
+    }
+
+    // Use actual Win32 message packing and independent client pixel positions.
+    fn mouse(message: u32, x: i32, y: i32) -> MSG {
+        MSG {
+            message,
+            lParam: ((y as u16 as isize) << 16) | x as u16 as isize,
+            ..Default::default()
+        }
+    }
+
+    fn wheel(x: i32, y: i32, delta: i16) -> MSG {
+        MSG {
+            wParam: (delta as u16 as usize) << 16,
+            ..mouse(WM_MOUSEWHEEL, x, y)
+        }
+    }
+
+    #[test]
+    fn disabled_ends_never_hover_capture_or_repeat() {
+        for (work, x, other) in [(5, 479, 597), (120, 597, 479)] {
+            let mut cfg = AppConfig::default();
+            cfg.focus.work_mins = work;
+            cfg.normalize();
+            let mut state = page(SettingsTab::Focus, cfg);
+            state.dispatch(&mouse(WM_MOUSEMOVE, x, 244), cfg, 1);
+            assert_eq!(state.hovered, None);
+            assert!(!state.clickable());
+            assert_eq!(
+                state.dispatch(&mouse(WM_LBUTTONDOWN, x, 244), cfg, 2),
+                Ignore
+            );
+            assert!(!state.capturing() && state.hold.is_none());
+            assert_eq!(
+                state.repeat(cfg, HOLD_INITIAL_TICKS + 2, POINT { x, y: 244 }),
+                Ignore
+            );
+            assert!(matches!(
+                state.dispatch(&mouse(WM_LBUTTONDOWN, other, 244), cfg, 3),
+                Save(_)
+            ));
+            assert!(state.capturing() && state.hold.is_some());
+        }
+        let mut cfg = AppConfig::default();
+        cfg.presence.cycle_reset_mins = cfg.presence.idle_pause_mins;
+        let mut state = page(SettingsTab::Presence, cfg);
+        assert_eq!(
+            state.dispatch(&mouse(WM_LBUTTONDOWN, 479, 260), cfg, 0),
+            Ignore
+        );
+        assert_eq!(
+            state.hit_at(597.0, 260.0),
+            Some(Target::Stepper(StepperId::CycleReset, 1))
+        );
+        cfg.presence.mode = AwayMode::Off;
+        layout(&mut state, cfg, &UpdateState::Idle, 15);
+        assert_eq!(state.hit_at(597.0, 260.0), None);
+        assert_eq!(state.dispatch(&wheel(530, 260, 120), cfg, 1), Ignore);
+    }
+
+    #[test]
+    fn check_press_cannot_install_and_install_is_bound_to_version() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::General, cfg);
+        let down = mouse(WM_LBUTTONDOWN, 570, 234);
+        let up = mouse(WM_LBUTTONUP, 570, 234);
+        let release = |patch| {
+            UpdateState::Available(ReleaseInfo {
+                version: Version {
+                    major: 2,
+                    minor: 0,
+                    patch,
+                },
+                download_url: String::new(),
+                sha256: None,
+                checksum_url: None,
+            })
+        };
+        state.dispatch(&down, cfg, 0);
+        assert_eq!(state.pressed, Some(Target::UpdateCheck));
+        layout(&mut state, cfg, &release(1), 15);
+        assert_eq!(state.dispatch(&up, cfg, 1), Redraw);
+        state.dispatch(&down, cfg, 2);
+        layout(&mut state, cfg, &release(2), 15);
+        assert_eq!(state.dispatch(&up, cfg, 3), Redraw);
+        state.dispatch(&down, cfg, 4);
+        assert_eq!(
+            state.dispatch(&up, cfg, 5),
+            Activate(Target::UpdateInstall(Version {
+                major: 2,
+                minor: 0,
+                patch: 2
+            }))
+        );
+        layout(&mut state, cfg, &UpdateState::Checking { manual: true }, 15);
+        assert_eq!(state.dispatch(&down, cfg, 6), Ignore);
+        assert!(!state.capturing());
+    }
+
+    #[test]
+    fn wheel_follows_page_during_animation_and_stationary_grace_period() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        state.win_h = WIN_H_MIN;
+        state.scale = 1.5;
+        state.position = Some(POINT { x: -1200, y: 50 });
+        let notch = wheel(-390, 284, -120); // logical (540, 156)
+        assert_eq!(state.dispatch(&wheel(-390, 284, -240), cfg, 0), Redraw);
+        assert_eq!(state.scroll_target, 88.0);
+        state.scroll_y = 80.0;
+        assert_eq!(
+            state.hit_at(540.0, 156.0),
+            Some(Target::StepperBody(StepperId::WorkMins))
+        );
+        // Still animating even after the time-based lock expires.
+        assert_eq!(state.dispatch(&notch, cfg, 4_000_000), Redraw);
+        assert_eq!(state.scroll_target, 132.0);
+        state.scroll_y = 132.0;
+        state.dispatch(&mouse(WM_MOUSEMOVE, 810, 234), cfg, 4_100_000);
+        assert_eq!(
+            state.hit_at(540.0, 156.0),
+            Some(Target::StepperBody(StepperId::BonusMins))
+        );
+        assert_eq!(state.dispatch(&notch, cfg, 6_000_000), Redraw);
+        assert_eq!(state.scroll_target, state.max_scroll());
+        state.scroll_y = state.scroll_target;
+        // Intentional move to the work stepper unlocks control editing.
+        state.dispatch(&mouse(WM_MOUSEMOVE, 810, 126), cfg, 6_100_000);
+        let mut next = cfg;
+        next.focus.work_mins -= 1;
+        assert_eq!(
+            state.dispatch(&wheel(-390, 176, -120), cfg, 6_200_000),
+            Save(next)
+        );
+    }
+
+    #[test]
+    fn settled_scroll_unlocks_after_timeout_and_wheel_batches_fine_steps() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        state.win_h = WIN_H_MIN;
+        state.dispatch(&wheel(540, 156, -240), cfg, 0);
+        state.scroll_y = 88.0;
+        assert_eq!(state.dispatch(&wheel(540, 156, 60), cfg, 4_000_000), Ignore);
+        let mut next = cfg;
+        next.focus.work_mins += 5;
+        assert_eq!(
+            state.dispatch(&wheel(597, 156, 540), cfg, 4_100_000),
+            Save(next)
+        );
+        assert_eq!(state.wheel_accum, 0);
+        let mut bed = page(SettingsTab::Bedtime, cfg);
+        let mut next = cfg;
+        next.bedtime.minutes = 23 * 60 + 25;
+        assert_eq!(bed.dispatch(&wheel(540, 154, 600), cfg, 1), Save(next));
+    }
+
+    #[test]
+    fn hold_rechecks_pointer_after_scroll_or_evening_row_insertion() {
+        let cfg = AppConfig::default();
+        let mut state = page(SettingsTab::Focus, cfg);
+        state.win_h = WIN_H_MIN;
+        let point = POINT { x: 597, y: 244 };
+        let Save(first) = state.dispatch(&mouse(WM_LBUTTONDOWN, 597, 244), cfg, 0) else {
+            panic!()
+        };
+        assert_eq!(first.focus.work_mins, cfg.focus.work_mins + 5);
+        layout(&mut state, first, &UpdateState::Idle, 15);
+        let Save(second) = state.repeat(first, HOLD_INITIAL_TICKS, point) else {
+            panic!()
+        };
+        assert_eq!(second.focus.work_mins, cfg.focus.work_mins + 10);
+        state.scroll_y = 44.0;
+        assert_eq!(
+            state.repeat(second, HOLD_INITIAL_TICKS + HOLD_REPEAT_TICKS, point),
+            Redraw
+        );
+        assert_eq!(
+            state.hovered,
+            Some(Target::Stepper(StepperId::BonusMins, 1))
+        );
+        assert!(!state.capturing() && state.hold.is_none());
+
+        let mut bed = page(SettingsTab::Bedtime, cfg);
+        let Save(next) = bed.dispatch(&mouse(WM_LBUTTONDOWN, 597, 338), cfg, 0) else {
+            panic!()
+        };
+        assert_eq!(next.bedtime.first_snooze_mins, 15);
+        layout(&mut bed, next, &UpdateState::Idle, 22);
+        assert_eq!(
+            bed.repeat(next, HOLD_INITIAL_TICKS, POINT { x: 597, y: 338 }),
+            Redraw
+        );
+        assert!(!bed.capturing() && bed.hold.is_none());
+    }
+
+    #[test]
+    fn slider_previews_ignore_wheel_and_only_button_up_saves() {
+        let mut cfg = AppConfig::default();
+        cfg.cues.sound_volume = 80;
+        let mut state = page(SettingsTab::Cues, cfg);
+        let down = mouse(WM_LBUTTONDOWN, 491, 300);
+        let up = mouse(WM_LBUTTONUP, 525, 300);
+        let escape = MSG {
+            message: WM_KEYDOWN,
+            wParam: VK_ESCAPE as usize,
+            ..Default::default()
+        };
+        for cancel in [
+            escape,
+            mouse(BLUR, 0, 0),
+            mouse(CANCEL_DRAG, 0, 0),
+            mouse(WM_MOUSEMOVE, 510, 300),
+        ] {
+            assert_eq!(state.dispatch(&down, cfg, 0), Redraw);
+            assert_eq!(state.volume(cfg), 50);
+            assert_eq!(state.dispatch(&wheel(491, 300, -360), cfg, 1), Ignore);
+            assert_eq!(state.volume(cfg), 50);
+            let action = state.dispatch(&cancel, cfg, 2);
+            assert_eq!(
+                action,
+                if cancel.message == WM_KEYDOWN {
+                    Activate(Target::Close)
+                } else {
+                    Redraw
+                }
+            );
+            assert_eq!(state.draft_volume, None);
+            assert_eq!(state.volume(cfg), 80);
+            assert!(!state.capturing());
+            assert_eq!(state.dispatch(&up, cfg, 3), Redraw);
+        }
+        state.dispatch(&down, cfg, 4);
+        let drag = MSG {
+            wParam: MK_LBUTTON as usize,
+            ..mouse(WM_MOUSEMOVE, 525, 300)
+        };
+        state.dispatch(&drag, cfg, 5);
+        assert_eq!(state.volume(cfg), 75);
+        let mut next = cfg;
+        next.cues.sound_volume = 75;
+        assert_eq!(state.dispatch(&up, cfg, 6), Save(next));
+        assert!(!state.capturing() && state.draft_volume.is_none());
+        next.cues.sound_volume = 65;
+        assert_eq!(state.dispatch(&wheel(491, 300, -360), cfg, 7), Save(next));
+    }
 
     #[test]
     fn formatting_helpers_handle_boundaries_cleanly() {
@@ -3287,7 +3009,10 @@ mod tests {
         assert!(win_h < WIN_H && win_h >= WIN_H_MIN);
         let mut state = SettingsState {
             win_h,
-            content_height: 430.0,
+            page: PageLayout {
+                height: 430.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let scroll_normal = state.max_scroll();
@@ -3298,8 +3023,14 @@ mod tests {
         state.scale = 2.0;
         state.win_h = WIN_H;
         let center = state.physical_center(POINT { x: 100, y: 50 });
-        assert_eq!(center.x, 100 + ((WIN_W + PAD * 2.0) * 2.0 * 0.5).round() as i32);
-        assert_eq!(center.y, 50 + ((WIN_H + PAD * 2.0) * 2.0 * 0.5).round() as i32);
+        assert_eq!(
+            center.x,
+            100 + ((WIN_W + PAD * 2.0) * 2.0 * 0.5).round() as i32
+        );
+        assert_eq!(
+            center.y,
+            50 + ((WIN_H + PAD * 2.0) * 2.0 * 0.5).round() as i32
+        );
     }
 
     #[test]

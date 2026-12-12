@@ -40,6 +40,7 @@ use std::{
     },
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
@@ -67,8 +68,41 @@ const AUTOSTART_COMPLETED: u32 = WM_APP + 5;
 const UPDATE_COMPLETED: u32 = WM_APP + 6;
 const SESSION_CHANGE: u32 = WM_APP + 7;
 const DISPLAY_POWER: u32 = WM_APP + 8;
+const IDLE_TIMER_MS: u32 = 1000;
 const PRESENCE_SAMPLE_MS: u32 = 500;
 const PRESENCE_SAMPLE_TICKS: u64 = PRESENCE_SAMPLE_MS as u64 * 10_000;
+
+// A modal message loop can dispatch our posted wakeups without calling App::event.
+// Latch interruptions and their start timestamps so an unlock or power-on can't erase elapsed time.
+static MONITOR_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+static LOCK_SEEN: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF_SEEN: AtomicBool = AtomicBool::new(false);
+static INTERRUPTION_START_TICKS: AtomicU64 = AtomicU64::new(0);
+static INTERRUPTION_START_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+static INTERRUPTION_END_TICKS: AtomicU64 = AtomicU64::new(0);
+static INTERRUPTION_END_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn latch_interruption_start() {
+    if INTERRUPTION_START_TICKS.load(Relaxed) == 0 {
+        INTERRUPTION_START_TICKS.store(now(), Relaxed);
+        INTERRUPTION_START_UPTIME_MS.store(presence::uptime_ms(), Relaxed);
+    }
+    INTERRUPTION_END_TICKS.store(0, Relaxed);
+    INTERRUPTION_END_UPTIME_MS.store(0, Relaxed);
+}
+
+fn latch_interruption_end() {
+    if INTERRUPTION_START_TICKS.load(Relaxed) != 0
+        && !SESSION_LOCKED.load(Relaxed)
+        && !DISPLAY_OFF.load(Relaxed)
+    {
+        INTERRUPTION_END_TICKS.store(now(), Relaxed);
+        INTERRUPTION_END_UPTIME_MS.store(presence::uptime_ms(), Relaxed);
+    }
+}
 
 fn work_milestones(cfg: FocusConfig) -> impl DoubleEndedIterator<Item = (usize, SoundCue, u64)> {
     [
@@ -243,7 +277,7 @@ struct App {
     menu_model: MenuModel,
     menu_last_activity: Option<u64>,
     selected: Option<MenuAction>,
-    menu_pressed: Option<MenuAction>,
+    menu_pressed: Option<(MenuAction, Option<updater::Version>)>,
     menu_keyboard_selection: bool,
     settings_state: SettingsState,
     autostart: autostart::Worker,
@@ -320,7 +354,11 @@ impl App {
             return;
         }
         self.last_audio_check = current;
+        let previous_level = self.visual_cue_level();
         self.system_muted = crate::audio::is_system_muted();
+        if self.settings_state.shown && self.visual_cue_level() != previous_level {
+            self.draw_settings(current);
+        }
     }
 
     fn set_timer_rate(&mut self, high: bool) {
@@ -331,7 +369,7 @@ impl App {
             }
             unsafe {
                 assert_ne!(
-                    SetTimer(self.monitor, 1, if high { 25 } else { 1000 }, None),
+                    SetTimer(self.monitor, 1, if high { 25 } else { IDLE_TIMER_MS }, None),
                     0
                 );
             }
@@ -404,10 +442,12 @@ impl App {
             self.last_fullscreen_sample = tick_now;
             self.fullscreen_busy = presence::is_fullscreen_busy();
         }
+        let idle = presence::idle_seconds_opt();
         PresenceSignal {
             now_ticks: tick_now,
             uptime_ms: presence::uptime_ms(),
-            idle_secs: presence::idle_seconds(),
+            idle_secs: idle.unwrap_or_default(),
+            idle_unavailable: idle.is_none(),
             session_locked: self.session_locked,
             display_off: self.display_off,
             fullscreen_busy: self.fullscreen_busy,
@@ -415,8 +455,13 @@ impl App {
     }
 
     fn update_presence(&mut self, tick_now: u64) {
-        self.last_presence_sample = tick_now;
         let signal = self.sample_presence_signal(tick_now);
+        self.apply_presence_signal(signal);
+    }
+
+    fn apply_presence_signal(&mut self, signal: PresenceSignal) {
+        let tick_now = signal.now_ticks;
+        self.last_presence_sample = tick_now;
         let event = self.presence.update(signal);
         self.anim.set_away(self.presence.is_away());
         match event {
@@ -476,11 +521,66 @@ impl App {
         self.anim.trigger_milestone(index, level);
     }
 
-    fn tick(&mut self, force_presence_sample: bool) -> bool {
+    fn sync_window_events(&mut self) {
+        let end_signal = self.sample_presence_signal(now());
+        self.sync_window_events_with(end_signal);
+    }
+
+    fn sync_window_events_with(&mut self, current_signal: PresenceSignal) {
+        let saw_lock = LOCK_SEEN.swap(false, Relaxed);
+        let saw_off = DISPLAY_OFF_SEEN.swap(false, Relaxed);
+        let start_ticks = INTERRUPTION_START_TICKS.swap(0, Relaxed);
+        let start_uptime_ms = INTERRUPTION_START_UPTIME_MS.swap(0, Relaxed);
+        let end_ticks = INTERRUPTION_END_TICKS.swap(0, Relaxed);
+        let end_uptime_ms = INTERRUPTION_END_UPTIME_MS.swap(0, Relaxed);
+        if saw_lock || saw_off {
+            self.session_locked |= saw_lock;
+            self.display_off |= saw_off;
+            self.cancel_shutdown_countdown();
+            self.hide_menu();
+            self.cancel_drag();
+            self.cancel_settings_interaction();
+            let mut signal = current_signal;
+            signal.session_locked = self.session_locked;
+            signal.display_off = self.display_off;
+            if start_ticks != 0 {
+                signal.now_ticks = start_ticks;
+                signal.uptime_ms = start_uptime_ms;
+            }
+            self.apply_presence_signal(signal);
+        }
+        let locked = SESSION_LOCKED.load(Relaxed);
+        let off = DISPLAY_OFF.load(Relaxed);
+        if (self.session_locked, self.display_off) != (locked, off) {
+            self.session_locked = locked;
+            self.display_off = off;
+            let mut signal = current_signal;
+            signal.session_locked = locked;
+            signal.display_off = off;
+            if !locked && !off && end_ticks != 0 {
+                signal.now_ticks = end_ticks;
+                signal.uptime_ms = end_uptime_ms;
+                // Unlocking itself proves user activity at unlock time.
+                signal.idle_secs = 0;
+                signal.idle_unavailable = false;
+            }
+            self.apply_presence_signal(signal);
+        }
+        if LAYOUT_DIRTY.swap(false, Relaxed) {
+            if self.drag.is_some() {
+                self.pending_layout = true;
+            } else {
+                self.hide_menu();
+                self.layout();
+            }
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        self.sync_window_events();
         let sample_tick = now();
         self.bedtime = self.config.bedtime.evaluate(LocalClock::now());
-        if force_presence_sample
-            || sample_tick.saturating_sub(self.last_presence_sample) >= PRESENCE_SAMPLE_TICKS
+        if sample_tick.saturating_sub(self.last_presence_sample) >= PRESENCE_SAMPLE_TICKS
             || self.presence.state() == PresenceState::PendingReturn
         {
             self.update_presence(sample_tick);
@@ -522,9 +622,6 @@ impl App {
             self.draw_menu();
         }
         self.tick_settings(tick_now, dt);
-        if self.settings_state.shown && level_changed {
-            self.draw_settings(tick_now);
-        }
         let worked = self.worked();
         if self.work_milestones_allowed() {
             for (index, cue) in
@@ -563,37 +660,14 @@ impl App {
             return Ok(true);
         }
         match message.message {
-            WM_TIMER if window == self.monitor => return Ok(self.tick(false)),
-            SESSION_CHANGE if window == self.monitor => match message.wParam as u32 {
-                WTS_SESSION_LOCK => {
-                    self.session_locked = true;
-                    self.hide_menu();
-                    self.cancel_drag();
-                    self.cancel_settings_interaction();
-                    return Ok(self.tick(true));
-                }
-                WTS_SESSION_UNLOCK => {
-                    self.session_locked = false;
-                    return Ok(self.tick(true));
-                }
-                _ => (),
-            },
-            DISPLAY_POWER if window == self.monitor => {
-                self.display_off = message.wParam != 0;
-                return Ok(self.tick(true));
+            WM_TIMER | SESSION_CHANGE | DISPLAY_POWER if window == self.monitor => {
+                return Ok(self.tick());
             }
             AUTOSTART_COMPLETED | UPDATE_COMPLETED if window == self.monitor => {
                 return Ok(self.drain_background_completions());
             }
             CLOSE if window == self.monitor => return Ok(false),
-            LAYOUT if window == self.monitor => {
-                if self.drag.is_some() {
-                    self.pending_layout = true;
-                } else {
-                    self.hide_menu();
-                    self.layout();
-                }
-            }
+            LAYOUT if window == self.monitor => self.sync_window_events(),
             _ if window == self.monitor => self.widget_event(message)?,
             _ => (),
         }
@@ -601,7 +675,7 @@ impl App {
     }
 }
 
-// Window callbacks only enqueue work; application state has one owner in the message loop.
+// Window callbacks only record notifications; App has one owner in the message loop.
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -628,17 +702,37 @@ unsafe extern "system" fn window_proc(
                 MA_NOACTIVATE as isize
             }
             WM_WTSSESSION_CHANGE => {
-                PostMessageW(window, SESSION_CHANGE, wparam, 0);
+                if matches!(wparam as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
+                    let locked = wparam as u32 == WTS_SESSION_LOCK;
+                    SESSION_LOCKED.store(locked, Relaxed);
+                    if locked {
+                        latch_interruption_start();
+                        LOCK_SEEN.store(true, Relaxed);
+                    } else {
+                        latch_interruption_end();
+                    }
+                    PostMessageW(window, SESSION_CHANGE, wparam, 0);
+                }
                 0
             }
             WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE as usize => {
                 // Windows owns the payload; copy the display state before returning.
                 if let Some(off) = presence::parse_display_state_lparam(lparam) {
+                    DISPLAY_OFF.store(off, Relaxed);
+                    if off {
+                        latch_interruption_start();
+                        DISPLAY_OFF_SEEN.store(true, Relaxed);
+                    } else {
+                        latch_interruption_end();
+                    }
                     PostMessageW(window, DISPLAY_POWER, off as usize, 0);
                 }
                 1
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+                if window as usize == MONITOR_WINDOW.load(Relaxed) {
+                    LAYOUT_DIRTY.store(true, Relaxed);
+                }
                 PostMessageW(window, LAYOUT, 0, 0);
                 0
             }
@@ -817,45 +911,41 @@ pub fn run() -> Result<(), String> {
     // Release the single-instance mutex before launching the updated executable.
     drop(instance_mutex);
     if let Some(exe) = restart_exe {
-        std::process::Command::new(&exe)
-            .arg("--updated")
-            .spawn()
-            .map_err(|e| format!("更新已完成，但重新启动失败：{e}"))?;
+        if let Err(e) = std::process::Command::new(&exe).arg("--updated").spawn() {
+            return Err(match updater::rollback_executable(&exe) {
+                Ok(()) => format!("更新已完成，但重新启动失败（已恢复原版本）：{e}"),
+                Err(rollback_err) => {
+                    format!("更新已完成，但重新启动失败（{e}），且恢复原版本失败：{rollback_err}")
+                }
+            });
+        }
     }
     Ok(())
 }
 
-fn run_session() -> Result<Option<PathBuf>, String> {
-    unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // Declare owners before App so its surfaces and borrowed window handles expire first.
-        let _gdiplus = GdiPlus::start()?;
-        let class = WindowClass::register()?;
+impl WindowClass {
+    fn create_app(&self, config: AppConfig) -> Result<([Window; 8], App), String> {
         // Debug builds expose a taskbar window so desktop automation can inspect the narrow capsule.
-        let monitor = class.window(w!("LullNudge"), null_mut(), !cfg!(debug_assertions), 0)?;
-        let _session_notifications = SessionNotificationGuard::register(monitor.0).ok();
-        let _display_power = DisplayPowerGuard::register(monitor.0).ok();
+        let monitor = self.window(w!("LullNudge"), null_mut(), !cfg!(debug_assertions), 0)?;
+        MONITOR_WINDOW.store(monitor.0 as usize, Relaxed);
         let click_through = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-        let aura = class.window(w!("LullNudge — 光效"), null_mut(), true, click_through)?;
-        let veil = class.window(w!("LullNudge — 夜幕"), null_mut(), true, click_through)?;
-        let hud = class.window(w!("LullNudge — 状态"), monitor.0, true, click_through)?;
-        let prompt = class.window(
+        let aura = self.window(w!("LullNudge — 光效"), null_mut(), true, click_through)?;
+        let veil = self.window(w!("LullNudge — 夜幕"), null_mut(), true, click_through)?;
+        let hud = self.window(w!("LullNudge — 状态"), monitor.0, true, click_through)?;
+        let prompt = self.window(
             w!("LullNudge — 归来确认"),
             monitor.0,
             true,
             WS_EX_NOACTIVATE,
         )?;
-        let overlay = class.window(w!("LullNudge — 休息"), monitor.0, false, 0)?;
-        let menu = class.window(
+        let overlay = self.window(w!("LullNudge — 休息"), monitor.0, false, 0)?;
+        let menu = self.window(
             w!("LullNudge — 菜单"),
             monitor.0,
             !cfg!(debug_assertions),
             0,
         )?;
-        let settings = class.settings_window(w!("LullNudge — 设置"))?;
-        let config = AppConfig::load();
+        let settings = self.settings_window(w!("LullNudge — 设置"))?;
         let sound = SoundPlayer::spawn();
         sound.set_config(config.cues.sound_enabled, config.cues.sound_volume);
         let mut anim = Animator::new();
@@ -863,10 +953,10 @@ fn run_session() -> Result<Option<PathBuf>, String> {
         let tick = now();
         let bedtime = config.bedtime.evaluate(LocalClock::now());
         let notify_hwnd = monitor.0 as usize;
-        let autostart = autostart::Worker::start(move || {
+        let autostart = autostart::Worker::start(move || unsafe {
             PostMessageW(notify_hwnd as HWND, AUTOSTART_COMPLETED, 0, 0);
         });
-        let updater = updater::Worker::start(move || {
+        let updater = updater::Worker::start(move || unsafe {
             PostMessageW(notify_hwnd as HWND, UPDATE_COMPLETED, 0, 0);
         });
         let bedtime_prev_stage = App::bedtime_stage_code(bedtime.phase);
@@ -875,7 +965,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
         } else {
             None
         };
-        let mut app = App {
+        let app = App {
             monitor: monitor.0,
             aura: aura.0,
             veil: veil.0,
@@ -950,11 +1040,29 @@ fn run_session() -> Result<Option<PathBuf>, String> {
             anim,
             sound,
         };
+        // Drop the owned popups before their owner.
+        Ok((
+            [settings, menu, overlay, prompt, hud, veil, aura, monitor],
+            app,
+        ))
+    }
+}
+
+fn run_session() -> Result<Option<PathBuf>, String> {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let _gdiplus = GdiPlus::start()?;
+        let class = WindowClass::register()?;
+        let (_windows, mut app) = class.create_app(AppConfig::load())?;
+        let _session_notifications = SessionNotificationGuard::register(app.monitor).ok();
+        let _display_power = DisplayPowerGuard::register(app.monitor).ok();
         app.update_presence(now());
         app.layout();
         app.autostart.refresh();
-        ShowWindow(monitor.0, SW_SHOWNOACTIVATE);
-        if SetTimer(monitor.0, 1, PRESENCE_SAMPLE_MS, None) == 0 {
+        ShowWindow(app.monitor, SW_SHOWNOACTIVATE);
+        if SetTimer(app.monitor, 1, IDLE_TIMER_MS, None) == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         app.update_timer_cadence();
@@ -973,6 +1081,7 @@ fn run_session() -> Result<Option<PathBuf>, String> {
                 Ok(true) => (),
                 Err(error) => {
                     report_error(&error);
+                    app.sync_window_events();
                     if !app.drain_background_completions() {
                         return Ok(app.restart_after_exit.take());
                     }
@@ -993,6 +1102,189 @@ mod tests {
     use windows_sys::core::GUID;
 
     static WINDOW_CLASS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn with_test_app(test: impl FnOnce(&mut App)) {
+        let _serial = WINDOW_CLASS_TEST.lock().unwrap();
+        let _gdiplus = GdiPlus::start().unwrap();
+        let class = WindowClass::register().unwrap();
+        let mut config = AppConfig::default();
+        config.bedtime.enabled = false;
+        config.cues.sound_enabled = false;
+        let (_windows, mut app) = class.create_app(config).unwrap();
+        SESSION_LOCKED.store(false, Relaxed);
+        DISPLAY_OFF.store(false, Relaxed);
+        LOCK_SEEN.store(false, Relaxed);
+        DISPLAY_OFF_SEEN.store(false, Relaxed);
+        INTERRUPTION_START_TICKS.store(0, Relaxed);
+        INTERRUPTION_START_UPTIME_MS.store(0, Relaxed);
+        INTERRUPTION_END_TICKS.store(0, Relaxed);
+        INTERRUPTION_END_UPTIME_MS.store(0, Relaxed);
+        LAYOUT_DIRTY.store(false, Relaxed);
+        test(&mut app);
+    }
+
+    pub(super) fn take_posted(window: HWND, message: u32) -> MSG {
+        let mut posted = MSG::default();
+        unsafe {
+            assert_ne!(
+                PeekMessageW(&mut posted, window, message, message, PM_REMOVE),
+                0
+            );
+        }
+        posted
+    }
+
+    pub(super) fn send_display_state(window: HWND, state: i32) {
+        #[repr(C)]
+        struct DisplaySetting {
+            setting: GUID,
+            len: u32,
+            state: i32,
+        }
+        let setting = DisplaySetting {
+            setting: GUID_CONSOLE_DISPLAY_STATE,
+            len: 4,
+            state,
+        };
+        unsafe {
+            SendMessageW(
+                window,
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE as usize,
+                &raw const setting as isize,
+            );
+        }
+    }
+
+    #[test]
+    fn modal_loop_can_consume_wakeups_without_losing_state_or_layout() {
+        with_test_app(|app| unsafe {
+            SendMessageW(
+                app.monitor,
+                WM_WTSSESSION_CHANGE,
+                WTS_SESSION_LOCK as usize,
+                0,
+            );
+            send_display_state(app.monitor, PowerMonitorOff);
+            SendMessageW(app.monitor, WM_DISPLAYCHANGE, 0, 0);
+            for message in [SESSION_CHANGE, DISPLAY_POWER, LAYOUT] {
+                // The dialog dispatches these directly, bypassing App::event.
+                DispatchMessageW(&take_posted(app.monitor, message));
+            }
+            assert!(!app.session_locked && !app.display_off);
+            assert_eq!(app.work_area.right, app.work_area.left);
+            app.sync_window_events();
+            assert!(app.session_locked && app.display_off && app.presence.is_away());
+            assert!(app.work_area.right > app.work_area.left);
+
+            SendMessageW(
+                app.monitor,
+                WM_WTSSESSION_CHANGE,
+                WTS_SESSION_UNLOCK as usize,
+                0,
+            );
+            send_display_state(app.monitor, PowerMonitorOn);
+            for message in [SESSION_CHANGE, DISPLAY_POWER] {
+                DispatchMessageW(&take_posted(app.monitor, message));
+            }
+            assert!(app.tick());
+            assert!(!app.session_locked && !app.display_off);
+        });
+    }
+
+    #[test]
+    fn lock_and_unlock_in_one_dialog_still_interrupt_a_pending_return() {
+        with_test_app(|app| {
+            let mut signal = app.sample_presence_signal(now());
+            signal.fullscreen_busy = false;
+            signal.idle_secs = app.config.presence.cycle_reset_secs();
+            app.presence.update(signal);
+            signal.idle_secs = 0;
+            assert_eq!(
+                app.presence.update(signal),
+                Some(PresenceEvent::ReturnPromptOpened)
+            );
+            app.session.cycle = 2;
+            for action in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
+                unsafe {
+                    SendMessageW(app.monitor, WM_WTSSESSION_CHANGE, action as usize, 0);
+                    DispatchMessageW(&take_posted(app.monitor, SESSION_CHANGE));
+                }
+            }
+            app.sync_window_events();
+            assert!(!app.session_locked);
+            assert!(app.presence.pending_return(now()).is_none());
+            assert_eq!(app.session.cycle, 0);
+        });
+    }
+
+    #[test]
+    fn modal_lock_duration_resets_work_and_cycle_after_unlock() {
+        with_test_app(|app| {
+            // Deterministic synthetic timestamps: 25m work, 20m lock, unlock, dialog closed 10s later.
+            let work_start = 1_000 * 10_000_000;
+            let lock_start_ticks = work_start + 1_500 * 10_000_000;
+            let lock_start_uptime = 2_500_000;
+            let unlock_ticks = lock_start_ticks + 1_200 * 10_000_000;
+            let unlock_uptime = lock_start_uptime + 1_200_000;
+            app.presence = PresenceTracker::new(app.config.presence, app.config.focus, work_start);
+            app.presence.update(PresenceSignal {
+                now_ticks: lock_start_ticks - 10 * 10_000_000,
+                uptime_ms: lock_start_uptime - 10_000,
+                idle_secs: 0,
+                ..PresenceSignal::default()
+            });
+            app.session.cycle = 2;
+            LOCK_SEEN.store(true, Relaxed);
+            SESSION_LOCKED.store(false, Relaxed);
+            INTERRUPTION_START_TICKS.store(lock_start_ticks, Relaxed);
+            INTERRUPTION_START_UPTIME_MS.store(lock_start_uptime, Relaxed);
+            INTERRUPTION_END_TICKS.store(unlock_ticks, Relaxed);
+            INTERRUPTION_END_UPTIME_MS.store(unlock_uptime, Relaxed);
+            app.sync_window_events_with(PresenceSignal {
+                now_ticks: unlock_ticks + 10 * 10_000_000,
+                uptime_ms: unlock_uptime + 10_000,
+                idle_secs: 0,
+                ..PresenceSignal::default()
+            });
+            assert!(!app.session_locked);
+            assert_eq!(app.session.cycle, 0);
+            assert_eq!(app.presence.worked_secs(unlock_ticks), 0);
+
+            // Brief 1-minute lock followed by 10 minutes with dialog still open must NOT reset cycle.
+            let short_lock_start = unlock_ticks + 300 * 10_000_000;
+            let short_lock_uptime = unlock_uptime + 300_000;
+            let short_unlock = short_lock_start + 60 * 10_000_000;
+            let short_unlock_uptime = short_lock_uptime + 60_000;
+            app.session.cycle = 2;
+            LOCK_SEEN.store(true, Relaxed);
+            SESSION_LOCKED.store(false, Relaxed);
+            INTERRUPTION_START_TICKS.store(short_lock_start, Relaxed);
+            INTERRUPTION_START_UPTIME_MS.store(short_lock_uptime, Relaxed);
+            INTERRUPTION_END_TICKS.store(short_unlock, Relaxed);
+            INTERRUPTION_END_UPTIME_MS.store(short_unlock_uptime, Relaxed);
+            app.sync_window_events_with(PresenceSignal {
+                now_ticks: short_unlock + 600 * 10_000_000,
+                uptime_ms: short_unlock_uptime + 600_000,
+                idle_secs: 0,
+                ..PresenceSignal::default()
+            });
+            assert_eq!(app.session.cycle, 2);
+            assert_eq!(app.presence.worked_secs(short_unlock), 300);
+        });
+    }
+
+    #[test]
+    fn settings_dpi_change_does_not_dirty_global_layout() {
+        with_test_app(|app| unsafe {
+            SendMessageW(app.settings, WM_DPICHANGED, 0, 0);
+            let _ = take_posted(app.settings, LAYOUT);
+            assert!(!LAYOUT_DIRTY.load(Relaxed));
+            SendMessageW(app.monitor, WM_DPICHANGED, 0, 0);
+            let _ = take_posted(app.monitor, LAYOUT);
+            assert!(LAYOUT_DIRTY.load(Relaxed));
+        });
+    }
 
     #[test]
     fn owned_windows_and_class_are_released_on_early_return() {
@@ -1036,29 +1328,13 @@ mod tests {
 
     #[test]
     fn window_proc_enqueues_session_and_copies_display_state() {
-        #[repr(C)]
-        struct DisplaySetting {
-            setting: GUID,
-            len: u32,
-            state: i32,
-        }
         let _serial = WINDOW_CLASS_TEST.lock().unwrap();
         let class = WindowClass::register().unwrap();
         let owner = class.window(w!("LullNudge"), null_mut(), true, 0).unwrap();
-        let mut posted = MSG::default();
         unsafe {
             for action in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
                 SendMessageW(owner.0, WM_WTSSESSION_CHANGE, action as usize, 0);
-                assert_ne!(
-                    PeekMessageW(
-                        &mut posted,
-                        owner.0,
-                        SESSION_CHANGE,
-                        SESSION_CHANGE,
-                        PM_REMOVE
-                    ),
-                    0
-                );
+                let posted = take_posted(owner.0, SESSION_CHANGE);
                 assert_eq!((posted.wParam, posted.lParam), (action as usize, 0));
             }
             for (state, off) in [
@@ -1066,29 +1342,8 @@ mod tests {
                 (PowerMonitorDim, 0),
                 (PowerMonitorOn, 0),
             ] {
-                {
-                    let setting = DisplaySetting {
-                        setting: GUID_CONSOLE_DISPLAY_STATE,
-                        len: 4,
-                        state,
-                    };
-                    SendMessageW(
-                        owner.0,
-                        WM_POWERBROADCAST,
-                        PBT_POWERSETTINGCHANGE as usize,
-                        &raw const setting as isize,
-                    );
-                }
-                assert_ne!(
-                    PeekMessageW(
-                        &mut posted,
-                        owner.0,
-                        DISPLAY_POWER,
-                        DISPLAY_POWER,
-                        PM_REMOVE
-                    ),
-                    0
-                );
+                send_display_state(owner.0, state);
+                let posted = take_posted(owner.0, DISPLAY_POWER);
                 assert_eq!((posted.wParam, posted.lParam), (off, 0));
             }
         }

@@ -124,6 +124,7 @@ pub struct Worker {
     requests: mpsc::Sender<Request>,
     completions: mpsc::Receiver<Completion>,
     pending_check: Option<bool>,
+    pending_install: Option<ReleaseInfo>,
 }
 
 impl Worker {
@@ -155,6 +156,7 @@ impl Worker {
             requests,
             completions,
             pending_check: None,
+            pending_install: None,
         }
     }
 
@@ -179,7 +181,9 @@ impl Worker {
             *pending_manual |= manual;
         } else {
             self.pending_check = Some(manual);
-            let _ = self.requests.send(Request::Check);
+            if let Err(err) = self.requests.send(Request::Check) {
+                self.disconnected(err);
+            }
         }
     }
 
@@ -190,7 +194,24 @@ impl Worker {
             _ => return,
         };
         self.state = State::Updating(release.version);
-        let _ = self.requests.send(Request::Install { release, refresh });
+        self.pending_install = Some(release.clone());
+        if let Err(err) = self.requests.send(Request::Install { release, refresh }) {
+            self.disconnected(err);
+        }
+    }
+
+    fn disconnected(&mut self, err: impl fmt::Display) -> PollOutcome {
+        let manual = self.pending_check.take();
+        if let Some(release) = self.pending_install.take() {
+            self.state = State::UpdateFailed(release, err.to_string());
+        } else if manual == Some(true) {
+            self.state = State::CheckFailed(err.to_string());
+        } else if matches!(self.state, State::Checking { .. }) {
+            self.state = State::Idle;
+        } else {
+            return PollOutcome::None;
+        }
+        PollOutcome::Changed
     }
 
     pub fn apply_staged_update(&mut self, new_path: &Path) -> Result<PathBuf, String> {
@@ -206,10 +227,22 @@ impl Worker {
 
     pub fn poll(&mut self) -> PollOutcome {
         let mut outcome = PollOutcome::None;
-        while let Ok(completion) = self.completions.try_recv() {
+        loop {
+            let completion = match self.completions.try_recv() {
+                Ok(completion) => completion,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(err @ mpsc::TryRecvError::Disconnected) => {
+                    if outcome == PollOutcome::None {
+                        outcome = self.disconnected(err);
+                    }
+                    break;
+                }
+            };
             match completion {
                 Completion::Checked(result) => {
-                    let manual = self.pending_check.take() == Some(true);
+                    let Some(manual) = self.pending_check.take() else {
+                        continue;
+                    };
                     if matches!(self.state, State::Updating(_) | State::ReadyToRestart(_)) {
                         continue;
                     }
@@ -228,20 +261,23 @@ impl Worker {
                         outcome = PollOutcome::Changed;
                     }
                 }
-                Completion::Staged(info, result) => match result {
-                    Ok(Some(new_path)) => {
-                        self.state = State::ReadyToRestart(info);
-                        outcome = PollOutcome::Restart(new_path);
+                Completion::Staged(info, result) => {
+                    self.pending_install = None;
+                    match result {
+                        Ok(Some(new_path)) => {
+                            self.state = State::ReadyToRestart(info);
+                            outcome = PollOutcome::Restart(new_path);
+                        }
+                        Ok(None) => {
+                            self.state = State::UpToDate { manual: true };
+                            outcome = PollOutcome::Changed;
+                        }
+                        Err(err) => {
+                            self.state = State::UpdateFailed(info, err.clone());
+                            outcome = PollOutcome::Error(err);
+                        }
                     }
-                    Ok(None) => {
-                        self.state = State::UpToDate { manual: true };
-                        outcome = PollOutcome::Changed;
-                    }
-                    Err(err) => {
-                        self.state = State::UpdateFailed(info, err.clone());
-                        outcome = PollOutcome::Error(err);
-                    }
-                },
+                }
             }
         }
         outcome
@@ -393,6 +429,15 @@ fn replace_executable(
     }
 
     Ok(())
+}
+
+pub fn rollback_executable(exe_path: &Path) -> Result<(), String> {
+    let old_path = sibling_artifact_path(exe_path, ".old");
+    match fs::rename(&old_path, exe_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: {err}", old_path.display())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,6 +1128,7 @@ mod tests {
                 requests,
                 completions,
                 pending_check: None,
+                pending_install: None,
             },
             incoming,
             outgoing,
@@ -1259,6 +1305,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_relaunch_restores_the_previous_binary_over_the_update() {
+        let temp = TempExe::new();
+        let exe = &temp.0;
+        let old = exe.with_file_name("LullNudge.exe.old");
+        let new = stage_executable(exe, b"BAD_UPDATE").unwrap();
+        replace_executable(exe, &new, |from, to| fs::rename(from, to)).unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"BAD_UPDATE");
+        assert_eq!(fs::read(&old).unwrap(), b"OLD_BINARY");
+        rollback_executable(exe).unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"OLD_BINARY");
+        assert!(!old.exists());
+        rollback_executable(exe).unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"OLD_BINARY");
+    }
+
+    #[test]
     fn failed_swap_restores_original() {
         let temp = TempExe::new();
         let exe = &temp.0;
@@ -1296,6 +1358,44 @@ mod tests {
         let new = stage_executable(exe, b"NEW_RETRY").unwrap();
         assert!(replace_executable(exe, &new, |from, to| fs::rename(from, to)).is_err());
         assert_eq!(fs::read(old).unwrap(), b"OLD_BINARY");
+    }
+
+    #[test]
+    fn failed_sends_do_not_leave_checks_or_installs_pending() {
+        let (mut worker, incoming, _outgoing) = worker_channels();
+        drop(incoming);
+        worker.check(false);
+        assert_eq!(worker.state(), &State::Idle);
+        worker.check(true);
+        assert!(matches!(worker.state(), State::CheckFailed(_)));
+        assert_eq!(worker.pending_check, None);
+
+        let info = release("9.1.0");
+        worker.state = State::Available(info.clone());
+        worker.install();
+        assert!(matches!(worker.state(), State::UpdateFailed(r, _) if r == &info));
+    }
+
+    #[test]
+    fn lost_completion_channel_settles_pending_operations_once() {
+        let (mut worker, _incoming, outgoing) = worker_channels();
+        worker.check(true);
+        drop(outgoing);
+        assert_eq!(worker.poll(), PollOutcome::Changed);
+        assert!(matches!(worker.state(), State::CheckFailed(_)));
+        assert_eq!(worker.pending_check, None);
+        assert_eq!(worker.poll(), PollOutcome::None);
+
+        let (mut worker, _incoming, outgoing) = worker_channels();
+        let info = release("9.2.0");
+        worker.state = State::Available(info.clone());
+        worker.check(false);
+        worker.install();
+        drop(outgoing);
+        assert_eq!(worker.poll(), PollOutcome::Changed);
+        assert!(matches!(worker.state(), State::UpdateFailed(r, _) if r == &info));
+        assert_eq!(worker.pending_check, None);
+        assert_eq!(worker.poll(), PollOutcome::None);
     }
 
     #[test]

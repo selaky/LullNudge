@@ -56,9 +56,7 @@ impl Scene {
     fn render(&mut self, scale: f32) -> Vec<TextAudit> {
         self.state.scale = scale;
         self.state.snap_animations(self.config, self.startup);
-        let (_, height, slider) = self.ctx().settings_hit_regions();
-        self.state.content_height = height;
-        self.state.slider_rect = slider;
+        self.state.page = self.ctx().page_layout();
         self.state.clamp_scroll();
         let surface = new_surface(scale, self.state.win_h);
         surface.enable_text_audit();
