@@ -15,17 +15,17 @@ use windows_sys::Win32::{
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const MENU_WIDTH: f32 = 220.0;
-const CARD_RADIUS: f32 = 11.0;
-const CONTROL_INSET: f32 = 12.0;
-const ROW_INSET: f32 = 6.0;
-const HEADER_HEIGHT: f32 = 20.0;
-const TOGGLE_ROW_HEIGHT: f32 = 26.0;
-const CONTROL_HEIGHT: f32 = 28.0;
-const ROW_HEIGHT: f32 = 28.0;
-const SWITCH_WIDTH: f32 = 32.0;
-const SWITCH_HEIGHT: f32 = 18.0;
-const STEPPER_BUTTON_WIDTH: f32 = 36.0;
+const MENU_WIDTH: f32 = 252.0;
+const CARD_RADIUS: f32 = 12.0;
+const CONTROL_INSET: f32 = 14.0;
+const ROW_INSET: f32 = 7.0;
+const HEADER_HEIGHT: f32 = 22.0;
+const TOGGLE_ROW_HEIGHT: f32 = 28.0;
+const CONTROL_HEIGHT: f32 = 32.0;
+const ROW_HEIGHT: f32 = 30.0;
+const SWITCH_WIDTH: f32 = 34.0;
+const SWITCH_HEIGHT: f32 = 19.0;
+const STEPPER_BUTTON_WIDTH: f32 = 40.0;
 const STEPPER_GAP: f32 = 2.0;
 const MENU_GRACE_TICKS: u64 = 15 * 10_000_000;
 
@@ -321,14 +321,14 @@ fn draw_three_segments<T: Copy + PartialEq>(
             1.0,
         );
     }
-    surface.fill_rounded_rect(seg_x, seg_y, seg_w, seg_h, 7.5, 0xff111319);
+    surface.fill_rounded_rect(seg_x, seg_y, seg_w, seg_h, 8.0, 0xff0e1016);
     surface.stroke_rounded_rect(
         seg_x + 0.5,
         seg_y + 0.5,
         seg_w - 1.0,
         seg_h - 1.0,
-        7.5,
-        0x16ffffff,
+        8.0,
+        0x20ffffff,
         1.0,
     );
     for ((label, mode), rect) in modes.into_iter().zip(three_segments(row)) {
@@ -336,23 +336,23 @@ fn draw_three_segments<T: Copy + PartialEq>(
         let active = active_mode == mode;
         let hovered = hovered_mode == Some(mode);
         if active {
-            surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 5.5, 0xff313746);
+            surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 6.0, 0xff363e52);
             surface.stroke_rounded_rect(
                 bx + 0.5,
                 seg_y + 2.5,
                 each_w - 1.0,
                 seg_h - 5.0,
-                5.5,
-                0x2cffffff,
+                6.0,
+                0x3cffffff,
                 1.0,
             );
         } else if hovered {
-            surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 5.5, 0x16ffffff);
+            surface.fill_rounded_rect(bx, seg_y + 2.0, each_w, seg_h - 4.0, 6.0, 0x1cffffff);
         }
         surface.text(
             label,
             "Microsoft YaHei UI",
-            11.5,
+            13.0,
             active,
             RectF {
                 X: bx,
@@ -363,9 +363,9 @@ fn draw_three_segments<T: Copy + PartialEq>(
             if active {
                 0xffffffff
             } else if hovered {
-                0xffd2d8e2
+                0xffe8eef6
             } else {
-                0xff949ca9
+                0xffc2cbd9
             },
             true,
         );
@@ -603,7 +603,7 @@ impl App {
         surface.clear(0);
 
         // Sleek frosted dark glass card matching the hover HUD aesthetic
-        surface.fill_rounded_rect(0.0, 0.0, width, height, CARD_RADIUS, 0xf5191c24);
+        surface.fill_rounded_rect(0.0, 0.0, width, height, CARD_RADIUS, 0xfa191c24);
         {
             let card = surface.rounded_path(0.0, 0.0, width, height, CARD_RADIUS);
             surface.clip_path(&card);
@@ -617,17 +617,17 @@ impl App {
                     X: 0.0,
                     Y: height + 1.0,
                 },
-                &[0xf61f222c, 0xf5161921],
+                &[0xfa1e222c, 0xf9151820],
                 &[0.0, 1.0],
             );
             surface.fill_linear_gradient_rect(
                 0.0,
                 0.0,
                 width,
-                26.0,
+                24.0,
                 PointF { X: 0.0, Y: 0.0 },
-                PointF { X: 0.0, Y: 26.0 },
-                &[0x12ffffff, 0x00ffffff],
+                PointF { X: 0.0, Y: 24.0 },
+                &[0x10ffffff, 0x00ffffff],
                 &[0.0, 1.0],
             );
             surface.reset_clip();
@@ -638,40 +638,40 @@ impl App {
             width - 1.0,
             height - 1.0,
             CARD_RADIUS,
-            0x30ffffff,
+            0x38ffffff,
             1.0,
         );
-        surface.line(14.0, 1.0, width - 14.0, 1.0, 0x18ffffff, 1.0);
+        surface.line(14.0, 1.0, width - 14.0, 1.0, 0x20ffffff, 1.0);
 
         // Section 1: Visual cue enhancement header + auto-active status
         let visual_cue_header_y = self.menu_model.visual_cue_header_y;
         surface.text_aligned(
             "视觉增强",
             "Microsoft YaHei UI",
-            11.5,
+            12.5,
             false,
             RectF {
                 X: CONTROL_INSET,
                 Y: visual_cue_header_y,
-                Width: 76.0,
+                Width: 88.0,
                 Height: HEADER_HEIGHT,
             },
-            0xffcfd5df,
+            0xffc6cfdc,
             StringAlignmentNear,
         );
         if self.visual_cue_mode == VisualCueMode::Auto && self.visual_cue_level().is_enhanced() {
             surface.text_aligned(
                 "已增强",
                 "Microsoft YaHei UI",
-                10.5,
+                12.0,
                 false,
                 RectF {
-                    X: 88.0,
+                    X: 102.0,
                     Y: visual_cue_header_y,
-                    Width: width - 88.0 - CONTROL_INSET,
+                    Width: width - 102.0 - CONTROL_INSET,
                     Height: HEADER_HEIGHT,
                 },
-                0xff72d8ff,
+                0xff8ce2ff,
                 StringAlignmentFar,
             );
         }
@@ -696,9 +696,9 @@ impl App {
                 toggle_row.Height,
                 6.5,
                 if self.menu_keyboard_selection {
-                    0x16ffffff
+                    0x1cffffff
                 } else {
-                    0x12ffffff
+                    0x16ffffff
                 },
             );
             if self.menu_keyboard_selection {
@@ -708,7 +708,7 @@ impl App {
                     toggle_row.Width - 1.0,
                     toggle_row.Height - 1.0,
                     6.5,
-                    Palette::TWILIGHT.top.argb(0.45),
+                    Palette::TWILIGHT.top.argb(0.55),
                     1.0,
                 );
             }
@@ -716,18 +716,20 @@ impl App {
         surface.text_aligned(
             "就寝提醒",
             "Microsoft YaHei UI",
-            11.5,
+            12.5,
             false,
             RectF {
                 X: CONTROL_INSET,
                 Y: toggle_row.Y,
-                Width: 72.0,
+                Width: 88.0,
                 Height: toggle_row.Height,
             },
-            if self.bedtime_config.enabled || toggle_hovered {
-                0xffcfd5df
+            if toggle_hovered {
+                0xffe2e8f2
+            } else if self.bedtime_config.enabled {
+                0xffc6cfdc
             } else {
-                0xff949ca9
+                0xffaeb8c8
             },
             StringAlignmentNear,
         );
@@ -738,15 +740,15 @@ impl App {
             surface.text_aligned(
                 "今晚跳过",
                 "Microsoft YaHei UI",
-                10.0,
+                12.0,
                 false,
                 RectF {
-                    X: 84.0,
+                    X: 100.0,
                     Y: toggle_row.Y,
-                    Width: switch_x - 84.0 - 7.0,
+                    Width: switch_x - 100.0 - 8.0,
                     Height: toggle_row.Height,
                 },
-                0xffb6a4d8,
+                0xffd2c3ff,
                 StringAlignmentFar,
             );
         }
@@ -773,8 +775,8 @@ impl App {
                 bed_y - 1.5,
                 seg_w + 3.0,
                 seg_h + 3.0,
-                9.0,
-                Palette::TWILIGHT.top.argb(0.50),
+                9.5,
+                Palette::TWILIGHT.top.argb(0.55),
                 1.0,
             );
         }
@@ -783,27 +785,27 @@ impl App {
             bed_y,
             seg_w,
             seg_h,
-            7.5,
-            if bed_enabled { 0xff111319 } else { 0x99111319 },
+            8.0,
+            if bed_enabled { 0xff0e1016 } else { 0xe00f1117 },
         );
         surface.stroke_rounded_rect(
             seg_x + 0.5,
             bed_y + 0.5,
             seg_w - 1.0,
             seg_h - 1.0,
-            7.5,
-            if bed_enabled { 0x16ffffff } else { 0x0effffff },
+            8.0,
+            if bed_enabled { 0x20ffffff } else { 0x18ffffff },
             1.0,
         );
 
         let (left_rect, center_rect, right_rect) = bedtime_stepper_rects(bed_row);
         if bed_enabled {
             let (mid_fill, mid_border) = if self.bedtime.skipped_tonight {
-                (Palette::TWILIGHT.mid.argb(0.14), 0x24b6a4d8)
+                (Palette::TWILIGHT.mid.argb(0.16), 0x34c6b6ea)
             } else {
                 (
-                    Palette::TWILIGHT.mid.argb(0.24),
-                    Palette::TWILIGHT.top.argb(0.30),
+                    Palette::TWILIGHT.mid.argb(0.28),
+                    Palette::TWILIGHT.top.argb(0.38),
                 )
             };
             surface.fill_rounded_rect(
@@ -811,7 +813,7 @@ impl App {
                 bed_y + 2.0,
                 center_rect.Width,
                 seg_h - 4.0,
-                5.5,
+                6.0,
                 mid_fill,
             );
             surface.stroke_rounded_rect(
@@ -819,23 +821,23 @@ impl App {
                 bed_y + 2.5,
                 center_rect.Width - 1.0,
                 seg_h - 5.0,
-                5.5,
+                6.0,
                 mid_border,
                 1.0,
             );
         }
         let time_str = self.bedtime_config.format_time();
         let time_fg = if !bed_enabled {
-            0xff5a606e
+            0xff929cac
         } else if self.bedtime.skipped_tonight {
-            0xffd0c9e3
+            0xffe0daf2
         } else {
             0xffffffff
         };
         surface.text(
             &time_str,
             "Segoe UI",
-            12.5,
+            13.5,
             bed_enabled,
             RectF {
                 X: center_rect.X,
@@ -858,37 +860,37 @@ impl App {
                     bed_y + 2.0,
                     rect.Width,
                     seg_h - 4.0,
-                    5.5,
-                    0x1cffffff,
+                    6.0,
+                    0x20ffffff,
                 );
             }
             let glyph_color = if !bed_enabled {
-                0xff4b515e
+                0xff727b8b
             } else if hovered {
                 0xffffffff
             } else {
-                0xff9aa1ad
+                0xffc2cbd9
             };
             let cx = rect.X + rect.Width * 0.5;
             let cy = bed_y + seg_h * 0.5;
-            surface.line(cx - 4.0, cy, cx + 4.0, cy, glyph_color, 1.5);
+            surface.line(cx - 4.5, cy, cx + 4.5, cy, glyph_color, 1.6);
             if is_plus {
-                surface.line(cx, cy - 4.0, cx, cy + 4.0, glyph_color, 1.5);
+                surface.line(cx, cy - 4.5, cx, cy + 4.5, glyph_color, 1.6);
             }
         }
 
         surface.text_aligned(
             "离开检测",
             "Microsoft YaHei UI",
-            11.5,
+            12.5,
             false,
             RectF {
                 X: CONTROL_INSET,
                 Y: self.menu_model.away_header_y,
-                Width: 76.0,
+                Width: 88.0,
                 Height: HEADER_HEIGHT,
             },
-            0xffcfd5df,
+            0xffc6cfdc,
             StringAlignmentNear,
         );
         draw_three_segments(
@@ -907,7 +909,7 @@ impl App {
                 divider_y,
                 width - CONTROL_INSET * 2.0,
                 1.0,
-                0x18ffffff,
+                0x1cffffff,
             );
         }
 
@@ -923,32 +925,32 @@ impl App {
                 }
                 MenuAction::SkipTonight => (
                     "今晚跳过就寝".to_owned(),
-                    if selected { 0xfff3ecff } else { 0xffd8d2ea },
-                    Palette::TWILIGHT.mid.argb(0.28),
+                    if selected { 0xfff8f3ff } else { 0xffe6e0f6 },
+                    Palette::TWILIGHT.mid.argb(0.32),
                     None,
                     false,
-                    Some(Palette::TWILIGHT.top.argb(0.85)),
+                    Some(Palette::TWILIGHT.top.argb(0.92)),
                 ),
                 MenuAction::ResumeTonight => (
                     "恢复今晚就寝".to_owned(),
-                    if selected { 0xfff3ecff } else { 0xffd8d2ea },
-                    Palette::TWILIGHT.mid.argb(0.28),
+                    if selected { 0xfff8f3ff } else { 0xffe6e0f6 },
+                    Palette::TWILIGHT.mid.argb(0.32),
                     None,
                     false,
-                    Some(0xff9f8fd1),
+                    Some(0xffb8a8e8),
                 ),
                 MenuAction::ResetTimer => (
                     "重置计时".to_owned(),
-                    0xffe4e8f0,
-                    0x1cffffff,
+                    0xfff2f5fa,
+                    0x20ffffff,
                     None,
                     false,
                     None,
                 ),
                 MenuAction::ResetPosition => (
                     "重置位置".to_owned(),
-                    0xffe4e8f0,
-                    0x1cffffff,
+                    0xfff2f5fa,
+                    0x20ffffff,
                     None,
                     false,
                     None,
@@ -956,20 +958,20 @@ impl App {
                 MenuAction::Autostart => {
                     let (color, hint, check) = match self.autostart.state() {
                         StartupState::Loading => {
-                            (0xff8b92a0, Some(("读取中…".to_owned(), 0xff8b92a0)), false)
+                            (0xffb4bece, Some(("读取中…".to_owned(), 0xffaeb8c8)), false)
                         }
                         StartupState::Applying => {
-                            (0xff8b92a0, Some(("应用中…".to_owned(), 0xff72d8ff)), false)
+                            (0xffb4bece, Some(("应用中…".to_owned(), 0xff8ee2ff)), false)
                         }
-                        StartupState::Ready(enabled) => (0xffe4e8f0, None, enabled),
+                        StartupState::Ready(enabled) => (0xfff2f5fa, None, enabled),
                         StartupState::Unavailable => {
-                            (0xff9aa1ad, Some(("不可用".to_owned(), 0xffd6a36c)), false)
+                            (0xffc2cbd9, Some(("不可用".to_owned(), 0xffe8ba82)), false)
                         }
                     };
                     (
                         "开机自启动".to_owned(),
                         color,
-                        0x1cffffff,
+                        0x20ffffff,
                         hint,
                         check,
                         None,
@@ -979,62 +981,62 @@ impl App {
                     let (text, color, hint, dot) = match self.updater.state() {
                         UpdateState::Idle | UpdateState::UpToDate { manual: false } => (
                             "检查更新".to_owned(),
-                            0xffe4e8f0,
-                            Some((format!("v{CURRENT_VERSION}"), 0xff7e8694)),
+                            0xfff2f5fa,
+                            Some((format!("v{CURRENT_VERSION}"), 0xffaeb8c8)),
                             None,
                         ),
                         UpdateState::Checking { .. } => (
                             "检查更新".to_owned(),
-                            0xff8b92a0,
-                            Some(("检查中…".to_owned(), 0xff8b92a0)),
+                            0xffb4bece,
+                            Some(("检查中…".to_owned(), 0xffaeb8c8)),
                             None,
                         ),
                         UpdateState::UpToDate { manual: true } => (
                             "检查更新".to_owned(),
-                            0xffe4e8f0,
-                            Some(("已是最新".to_owned(), 0xff72d8ff)),
+                            0xfff2f5fa,
+                            Some(("已是最新".to_owned(), 0xff8ee2ff)),
                             None,
                         ),
                         UpdateState::Available(info) => (
                             format!("更新到 v{}", info.version),
-                            0xffa6ebff,
-                            Some(("点击更新".to_owned(), 0xff72d8ff)),
-                            Some(0xff72d8ff),
+                            0xffb4efff,
+                            Some(("点击更新".to_owned(), 0xff8ee2ff)),
+                            Some(0xff8ee2ff),
                         ),
                         UpdateState::Updating(ver) => (
                             format!("更新到 v{ver}"),
-                            0xff8b92a0,
-                            Some(("下载中…".to_owned(), 0xff72d8ff)),
-                            Some(0xff72d8ff),
+                            0xffb4bece,
+                            Some(("下载中…".to_owned(), 0xff8ee2ff)),
+                            Some(0xff8ee2ff),
                         ),
                         UpdateState::ReadyToRestart(_) => {
-                            ("正在重启…".to_owned(), 0xff72d8ff, None, Some(0xff72d8ff))
+                            ("正在重启…".to_owned(), 0xff8ee2ff, None, Some(0xff8ee2ff))
                         }
                         UpdateState::NoRelease => (
                             "检查更新".to_owned(),
-                            0xffe4e8f0,
-                            Some(("暂无发布".to_owned(), 0xff9aa1ad)),
+                            0xfff2f5fa,
+                            Some(("暂无发布".to_owned(), 0xffaeb8c8)),
                             None,
                         ),
                         UpdateState::CheckFailed(_) => (
                             "检查更新".to_owned(),
-                            0xffe4e8f0,
-                            Some(("检查失败".to_owned(), 0xffd6a36c)),
+                            0xfff2f5fa,
+                            Some(("检查失败".to_owned(), 0xffe8ba82)),
                             None,
                         ),
                         UpdateState::UpdateFailed(info, _) => (
                             format!("重试 v{}", info.version),
-                            0xffe4e8f0,
-                            Some(("更新失败".to_owned(), 0xffd6a36c)),
-                            Some(0xffd6a36c),
+                            0xfff2f5fa,
+                            Some(("更新失败".to_owned(), 0xffe8ba82)),
+                            Some(0xffe8ba82),
                         ),
                     };
-                    (text, color, 0x1cffffff, hint, false, dot)
+                    (text, color, 0x20ffffff, hint, false, dot)
                 }
                 MenuAction::Exit => (
                     "退出".to_owned(),
-                    if selected { 0xffff867e } else { 0xffdce1ea },
-                    0x26ff5c54,
+                    if selected { 0xffff9e96 } else { 0xffeef2f8 },
+                    0x2cff5c54,
                     None,
                     false,
                     None,
@@ -1049,12 +1051,12 @@ impl App {
             surface.text(
                 &text,
                 "Microsoft YaHei UI",
-                12.5,
+                13.5,
                 false,
                 RectF {
-                    X: 28.0,
+                    X: 30.0,
                     Y: bounds.Y,
-                    Width: width - 38.0,
+                    Width: width - 42.0,
                     Height: bounds.Height,
                 },
                 color,
@@ -1064,12 +1066,12 @@ impl App {
                 surface.text_aligned(
                     &hint_text,
                     "Microsoft YaHei UI",
-                    10.5,
+                    12.0,
                     false,
                     RectF {
-                        X: 112.0,
+                        X: 126.0,
                         Y: bounds.Y,
-                        Width: width - 112.0 - CONTROL_INSET,
+                        Width: width - 126.0 - CONTROL_INSET,
                         Height: bounds.Height,
                     },
                     hint_color,
@@ -1078,10 +1080,10 @@ impl App {
             }
             let cy = bounds.Y + bounds.Height * 0.5;
             if check {
-                surface.line(13.5, cy + 0.5, 16.5, cy + 3.5, 0xff72d8ff, 1.6);
-                surface.line(16.5, cy + 3.5, 22.0, cy - 3.5, 0xff72d8ff, 1.6);
+                surface.line(14.5, cy + 0.5, 17.5, cy + 3.5, 0xff8ee2ff, 1.7);
+                surface.line(17.5, cy + 3.5, 23.0, cy - 3.5, 0xff8ee2ff, 1.7);
             } else if let Some(dot_color) = dot {
-                surface.ellipse(15.0, cy - 2.5, 5.0, 5.0, dot_color);
+                surface.ellipse(15.5, cy - 2.75, 5.5, 5.5, dot_color);
             }
         }
 

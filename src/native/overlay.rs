@@ -30,8 +30,8 @@ const CURTAIN_INTERACT_GUARD_TICKS: u64 = 3_000_000;
 const SHUTDOWN_COUNTDOWN_SECS: u64 = 3;
 const SHUTDOWN_COUNTDOWN_TICKS: u64 = SHUTDOWN_COUNTDOWN_SECS * 10_000_000;
 const SHUTDOWN_GRACE_SECS: u64 = 120;
-const CURTAIN_BUTTON_WIDTH: f32 = 188.0;
-const CURTAIN_BUTTON_HEIGHT: f32 = 44.0;
+const CURTAIN_BUTTON_WIDTH: f32 = 200.0;
+const CURTAIN_BUTTON_HEIGHT: f32 = 46.0;
 const CURTAIN_BUTTON_GAP: f32 = 14.0;
 
 #[derive(Clone, Copy, Default)]
@@ -818,13 +818,13 @@ impl App {
         let cy = height * 0.48;
 
         // Deep serene starlight backdrop + gentle moonlit glow
-        surface.clear(0xf2080714);
+        surface.clear(0xf6080714);
         let accent = if content.overdue_minutes >= 15 {
             Palette::MIDNIGHT
         } else {
             Palette::TWILIGHT
         };
-        surface.radial_glow(cx, cy - 28.0, 380.0, 290.0, accent.glow, 0.16);
+        surface.radial_glow(cx, cy - 28.0, 380.0, 290.0, accent.glow, 0.14);
 
         // Self-evident vector crescent moon above the clock
         surface.draw_crescent_moon(cx, cy - 134.0, 22.0);
@@ -844,7 +844,7 @@ impl App {
             108.0,
             true,
             line(cy - 86.0, 132.0),
-            0xfff6f4ff,
+            0xfff8f6ff,
             true,
         );
 
@@ -860,10 +860,10 @@ impl App {
         surface.text(
             &subtitle,
             "Microsoft YaHei UI",
-            18.0,
+            20.0,
             false,
-            line(cy + 56.0, 28.0),
-            accent.accent_text.argb(0.95),
+            line(cy + 56.0, 30.0),
+            accent.accent_text.argb(1.0),
             true,
         );
 
@@ -872,10 +872,10 @@ impl App {
             surface.text(
                 &format!("今日积分 {}", content.score),
                 "Microsoft YaHei UI",
-                14.0,
+                15.0,
                 false,
-                line(cy + 94.0, 22.0),
-                0xff8e8ba6,
+                line(cy + 96.0, 24.0),
+                0xffb8b5cc,
                 true,
             );
         }
@@ -906,7 +906,7 @@ impl App {
             surface.text(
                 &countdown_label,
                 "Microsoft YaHei UI",
-                13.5,
+                14.5,
                 true,
                 shutdown_rect,
                 0xffffffff,
@@ -914,41 +914,41 @@ impl App {
             );
         } else {
             let idle_bg = if content.shutdown_pressed {
-                Palette::TWILIGHT.mid.argb(0.56)
+                Palette::TWILIGHT.mid.argb(0.58)
             } else if content.shutdown_hover {
-                Palette::TWILIGHT.mid.argb(0.42)
+                Palette::TWILIGHT.mid.argb(0.44)
             } else {
-                Palette::TWILIGHT.mid.argb(0.26)
+                Palette::TWILIGHT.mid.argb(0.30)
             };
             let idle_rim = if content.shutdown_pressed {
                 Palette::TWILIGHT.top.argb(0.95)
             } else if content.shutdown_hover {
-                Palette::TWILIGHT.top.argb(0.86)
+                Palette::TWILIGHT.top.argb(0.88)
             } else {
-                Palette::TWILIGHT.top.argb(0.54)
+                Palette::TWILIGHT.top.argb(0.60)
             };
             let idle_fg = if content.shutdown_hover || content.shutdown_pressed {
                 0xffffffff
             } else {
-                0xfff2eeff
+                0xfff6f4ff
             };
             Self::draw_progress_pill(surface, shutdown_rect, idle_bg, 0.0, [0, 0], idle_rim, 1.1);
             surface.draw_power_icon(
-                shutdown_rect.X + 62.0,
+                shutdown_rect.X + 66.0,
                 shutdown_rect.Y + shutdown_rect.Height * 0.5 + 0.5,
-                5.5,
+                5.8,
                 idle_fg,
-                1.55,
+                1.6,
             );
             surface.text_aligned(
                 "立即关机",
                 "Microsoft YaHei UI",
-                14.0,
+                15.0,
                 false,
                 RectF {
-                    X: shutdown_rect.X + 75.5,
+                    X: shutdown_rect.X + 80.0,
                     Y: shutdown_rect.Y,
-                    Width: shutdown_rect.Width - 75.5,
+                    Width: shutdown_rect.Width - 80.0,
                     Height: shutdown_rect.Height,
                 },
                 idle_fg,
@@ -960,19 +960,19 @@ impl App {
         let snooze_rect = viewport.snooze_button();
         let hold_p = f32::from(content.hold_step) / HOLD_PROGRESS_STEPS;
         let rim_alpha = if hold_p > 0.01 {
-            0.85
+            0.88
         } else if content.hover {
-            0.55
+            0.62
         } else {
-            0.28
+            0.38
         };
         Self::draw_progress_pill(
             surface,
             snooze_rect,
             if content.hover || hold_p > 0.01 {
-                0x28ffffff
+                0x2cffffff
             } else {
-                0x16ffffff
+                0x1effffff
             },
             hold_p,
             [
@@ -988,13 +988,13 @@ impl App {
         surface.text(
             &btn_label,
             "Microsoft YaHei UI",
-            14.0,
+            15.0,
             hold_p > 0.01,
             snooze_rect,
             if content.hover || hold_p > 0.01 {
-                0xfff8f6ff
+                0xffffffff
             } else {
-                0xffd6d2e8
+                0xffe8e5f5
             },
             true,
         );
@@ -1014,17 +1014,17 @@ impl App {
         let cy = height * 0.48;
 
         // Deep serene backdrop + subtle ambient spotlight
-        surface.clear(0xea0a0c12);
+        surface.clear(0xf30a0c12);
         let accent = if rest.is_double_bonus {
             Palette::GOLD
         } else {
             Palette::BLUE
         };
-        surface.radial_glow(cx, cy, 340.0, 260.0, accent.glow, 0.14);
+        surface.radial_glow(cx, cy, 340.0, 260.0, accent.glow, 0.12);
 
         // Delicate circular progress ring framing the countdown
         let ring_r = 168.0;
-        surface.stroke_ellipse(cx, cy - 12.0, ring_r, ring_r, 0x16ffffff, 2.5);
+        surface.stroke_ellipse(cx, cy - 12.0, ring_r, ring_r, 0x1effffff, 2.5);
         if progress > 0.002 {
             surface.draw_arc(
                 cx - ring_r,
@@ -1033,7 +1033,7 @@ impl App {
                 ring_r * 2.0,
                 -90.0,
                 360.0 * progress,
-                accent.top.argb(0.72),
+                accent.top.argb(0.76),
                 3.0,
             );
         }
@@ -1050,16 +1050,16 @@ impl App {
             108.0,
             true,
             line(cy - 88.0, 136.0),
-            0xfff8fafc,
+            0xffffffff,
             true,
         );
         surface.text(
             &rest.title,
             "Microsoft YaHei UI",
-            18.0,
+            20.0,
             false,
-            line(cy + 48.0, 26.0),
-            0xffd4dae4,
+            line(cy + 48.0, 28.0),
+            0xffedf1f7,
             true,
         );
         surface.text(
@@ -1068,16 +1068,16 @@ impl App {
             32.0,
             true,
             line(cy + 188.0, 40.0),
-            0xffffd700,
+            0xffffde3b,
             true,
         );
         surface.text(
             &format!("当前已有积分: {}", self.session.score),
             "Microsoft YaHei UI",
-            15.0,
+            16.0,
             false,
-            line(cy + 236.0, 22.0),
-            0xff9aa3b2,
+            line(cy + 236.0, 24.0),
+            0xffbcc6d6,
             true,
         );
 
@@ -1088,9 +1088,9 @@ impl App {
             button.Width,
             button.Height,
             if self.close_hover {
-                0xb4c83232
+                0xc8c83232
             } else {
-                0x18ffffff
+                0x22ffffff
             },
         );
         surface.stroke_ellipse(
@@ -1099,9 +1099,9 @@ impl App {
             button.Width * 0.5,
             button.Height * 0.5,
             if self.close_hover {
-                0x60ffffff
+                0x78ffffff
             } else {
-                0x24ffffff
+                0x38ffffff
             },
             1.0,
         );
@@ -1117,7 +1117,7 @@ impl App {
             if self.close_hover {
                 0xffffffff
             } else {
-                0x80ffffff
+                0xccffffff
             },
             true,
         );

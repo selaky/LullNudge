@@ -16,15 +16,15 @@ use windows_sys::Win32::{
     },
 };
 
-const WIDTH: f32 = 232.0;
-const HEIGHT: f32 = 114.0;
+const WIDTH: f32 = 268.0;
+const HEIGHT: f32 = 128.0;
 const PAD: f32 = 12.0;
-const CARD_RADIUS: f32 = 13.0;
-const INSET: f32 = 16.0;
+const CARD_RADIUS: f32 = 14.0;
+const INSET: f32 = 18.0;
 const CONTENT_WIDTH: f32 = WIDTH - INSET * 2.0;
-const BUTTON_Y: f32 = 66.0;
-const BUTTON_H: f32 = 32.0;
-const BUTTON_GAP: f32 = 8.0;
+const BUTTON_Y: f32 = 76.0;
+const BUTTON_H: f32 = 36.0;
+const BUTTON_GAP: f32 = 10.0;
 const BUTTON_W: f32 = (CONTENT_WIDTH - BUTTON_GAP) / 2.0;
 const FONT: &str = "Microsoft YaHei UI";
 
@@ -52,12 +52,12 @@ impl PromptButton {
 
     fn style(self, hovered: bool, pressed: bool) -> (&'static str, u32, u32, u32) {
         match (self, hovered, pressed) {
-            (Self::Left, true, true) => ("刚才离开了", 0x2cffffff, 0x38ffffff, 0xffffffff),
-            (Self::Left, true, false) => ("刚才离开了", 0x20ffffff, 0x30ffffff, 0xfff3f6fa),
-            (Self::Left, false, _) => ("刚才离开了", 0x12ffffff, 0x1affffff, 0xffd2d8e2),
-            (Self::Stayed, true, true) => ("没离开", 0x5200b8ff, 0x9472e0ff, 0xffffffff),
-            (Self::Stayed, true, false) => ("没离开", 0x4000b8ff, 0x7c72e0ff, 0xffffffff),
-            (Self::Stayed, false, _) => ("没离开", 0x2a00b4ff, 0x4848dcff, 0xffe4f7ff),
+            (Self::Left, true, true) => ("刚才离开了", 0x34ffffff, 0x52ffffff, 0xffffffff),
+            (Self::Left, true, false) => ("刚才离开了", 0x28ffffff, 0x44ffffff, 0xffffffff),
+            (Self::Left, false, _) => ("刚才离开了", 0x1cffffff, 0x30ffffff, 0xfff0f4fa),
+            (Self::Stayed, true, true) => ("没离开", 0x6000b8ff, 0xa492ecff, 0xffffffff),
+            (Self::Stayed, true, false) => ("没离开", 0x4e00b8ff, 0x8c7ee4ff, 0xffffffff),
+            (Self::Stayed, false, _) => ("没离开", 0x3c00b4ff, 0x685ce0ff, 0xffffffff),
         }
     }
 }
@@ -140,20 +140,20 @@ fn paint_card(
             X: PAD,
             Y: PAD + HEIGHT,
         },
-        &[0xf41e222c, 0xf2151820],
+        &[0xfa1d212b, 0xf9151820],
         &[0.0, 1.0],
     );
     surface.fill_linear_gradient_rect(
         PAD,
         PAD,
         WIDTH,
-        28.0,
+        24.0,
         PointF { X: PAD, Y: PAD },
         PointF {
             X: PAD,
-            Y: PAD + 28.0,
+            Y: PAD + 24.0,
         },
-        &[0x13ffffff, 0x00ffffff],
+        &[0x10ffffff, 0x00ffffff],
         &[0.0, 1.0],
     );
     surface.radial_glow(
@@ -162,16 +162,16 @@ fn paint_card(
         88.0,
         52.0,
         Palette::AWAY.glow,
-        0.13,
+        0.09,
     );
 
     // Flush-clipped 30s auto-settle hairline along the bottom edge of the card
     let bar_h = 2.5;
     let bar_y = PAD + HEIGHT - bar_h;
-    surface.rect(PAD, bar_y, WIDTH, bar_h, 0x0effffff);
+    surface.rect(PAD, bar_y, WIDTH, bar_h, 0x14ffffff);
     let remaining_width = WIDTH * snapshot.progress.clamp(0.0, 1.0);
     if remaining_width > 0.5 {
-        surface.rect(PAD, bar_y, remaining_width, bar_h, 0x7a7ca8d6);
+        surface.rect(PAD, bar_y, remaining_width, bar_h, 0x968cc0f0);
     }
     surface.reset_clip();
 
@@ -182,7 +182,7 @@ fn paint_card(
         WIDTH - 1.0,
         HEIGHT - 1.0,
         CARD_RADIUS,
-        0x26ffffff,
+        0x36ffffff,
         1.0,
     );
     surface.line(
@@ -190,7 +190,7 @@ fn paint_card(
         PAD + 1.0,
         PAD + WIDTH - 14.0,
         PAD + 1.0,
-        0x1affffff,
+        0x22ffffff,
         1.0,
     );
 
@@ -198,15 +198,15 @@ fn paint_card(
     surface.text_aligned(
         &format_idle_headline(snapshot.idle_secs),
         FONT,
-        12.5,
-        false,
+        14.5,
+        true,
         RectF {
             X: PAD + INSET,
-            Y: PAD + 15.0,
+            Y: PAD + 16.0,
             Width: CONTENT_WIDTH,
-            Height: 22.0,
+            Height: 24.0,
         },
-        0xfff3f6fa,
+        0xffffffff,
         StringAlignmentNear,
     );
     surface.text_aligned(
@@ -216,15 +216,15 @@ fn paint_card(
             snapshot.prior_work_secs % 60
         ),
         FONT,
-        11.0,
+        12.5,
         false,
         RectF {
             X: PAD + INSET,
-            Y: PAD + 39.0,
+            Y: PAD + 43.0,
             Width: CONTENT_WIDTH,
-            Height: 16.0,
+            Height: 20.0,
         },
-        0xff8c94a4,
+        0xffbcc6d6,
         StringAlignmentNear,
     );
 
@@ -241,7 +241,15 @@ fn paint_card(
         } = bounds;
         surface.fill_rounded_rect(x, y, w, h, 8.0, fill);
         surface.stroke_rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, border, 1.0);
-        surface.text(label, FONT, 11.5, false, bounds, color, true);
+        surface.text(
+            label,
+            FONT,
+            13.0,
+            button == PromptButton::Stayed,
+            bounds,
+            color,
+            true,
+        );
     }
 }
 

@@ -23,8 +23,8 @@ use windows_sys::Win32::{
 };
 
 const AURA_DEPTH: f32 = 196.0;
-const HUD_W: f32 = 160.0;
-const HUD_H: f32 = 82.0;
+const HUD_W: f32 = 192.0;
+const HUD_H: f32 = 96.0;
 const HUD_PAD: f32 = 10.0;
 
 impl App {
@@ -725,28 +725,28 @@ impl App {
         let h = HUD_H;
 
         // Soft ambient drop shadow
-        surface.fill_rounded_rect(x - 1.0, y + 3.0, w + 2.0, h + 2.0, 14.0, 0x38000000);
-        surface.fill_rounded_rect(x - 3.0, y + 5.0, w + 6.0, h + 4.0, 16.0, 0x1e000000);
+        surface.fill_rounded_rect(x - 1.0, y + 3.0, w + 2.0, h + 2.0, 15.0, 0x38000000);
+        surface.fill_rounded_rect(x - 3.0, y + 5.0, w + 6.0, h + 4.0, 17.0, 0x1e000000);
 
-        // Frosted dark glass card
-        surface.fill_rounded_rect(x, y, w, h, 12.0, 0xea16181f);
+        // Frosted dark glass card (high opacity prevents bright background bleed-through)
+        surface.fill_rounded_rect(x, y, w, h, 13.0, 0xf9151820);
 
         // Subtle inner top sheen
         {
-            let clip = surface.rounded_path(x, y, w, h, 12.0);
+            let clip = surface.rounded_path(x, y, w, h, 13.0);
             surface.clip_path(&clip);
             surface.fill_linear_gradient_rect(
                 x,
                 y,
                 w,
-                26.0,
+                24.0,
                 PointF { X: x, Y: y },
-                PointF { X: x, Y: y + 26.0 },
-                &[0x16ffffff, 0x00ffffff],
+                PointF { X: x, Y: y + 24.0 },
+                &[0x12ffffff, 0x00ffffff],
                 &[0.0, 1.0],
             );
-            // Tiny subtle color wash near the accent side
-            surface.radial_glow(x + 24.0, y + 40.0, 56.0, 42.0, frame.palette.glow, 0.14);
+            // Gentle accent wash kept soft so status text contrast stays crisp
+            surface.radial_glow(x + 18.0, y + 24.0, 56.0, 38.0, frame.palette.glow, 0.08);
             surface.reset_clip();
         }
 
@@ -756,8 +756,8 @@ impl App {
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            12.0,
-            frame.palette.top.argb(0.32),
+            13.0,
+            frame.palette.top.argb(0.42),
             1.0,
         );
 
@@ -772,40 +772,50 @@ impl App {
         surface.text_aligned(
             &headline,
             "Segoe UI",
-            22.0,
+            24.0,
             true,
             RectF {
-                X: x + 14.0,
-                Y: y + 8.0,
-                Width: 96.0,
-                Height: 28.0,
+                X: x + 16.0,
+                Y: y + 10.0,
+                Width: 108.0,
+                Height: 30.0,
             },
-            0xfff5f7fa,
+            0xffffffff,
             StringAlignmentNear,
         );
 
-        // Show a subtle top-right badge only when enhanced visual cues are active.
+        // Show a top-right badge only when enhanced visual cues are active.
         if self.visual_cue_level().is_enhanced() {
+            let badge = RectF {
+                X: x + w - 56.0,
+                Y: y + 14.0,
+                Width: 42.0,
+                Height: 22.0,
+            };
             surface.fill_rounded_rect(
-                x + w - 46.0,
-                y + 12.0,
-                34.0,
-                18.0,
-                6.0,
-                frame.palette.glow.argb(0.18),
+                badge.X,
+                badge.Y,
+                badge.Width,
+                badge.Height,
+                7.0,
+                frame.palette.glow.argb(0.20),
+            );
+            surface.stroke_rounded_rect(
+                badge.X + 0.5,
+                badge.Y + 0.5,
+                badge.Width - 1.0,
+                badge.Height - 1.0,
+                7.0,
+                frame.palette.accent_text.argb(0.45),
+                1.0,
             );
             surface.text(
                 "增强",
                 "Microsoft YaHei UI",
-                10.0,
+                12.0,
                 false,
-                RectF {
-                    X: x + w - 46.0,
-                    Y: y + 12.0,
-                    Width: 34.0,
-                    Height: 18.0,
-                },
-                frame.palette.accent_text.argb(0.95),
+                badge,
+                frame.palette.accent_text.argb(1.0),
                 true,
             );
         }
@@ -841,20 +851,20 @@ impl App {
                 }
             },
         };
-        surface.radial_glow(x + 18.0, y + 44.5, 6.5, 6.5, frame.palette.glow, 0.55);
-        surface.ellipse(x + 15.0, y + 41.5, 6.0, 6.0, frame.palette.mid.argb(1.0));
+        surface.radial_glow(x + 19.5, y + 52.0, 6.5, 6.5, frame.palette.glow, 0.45);
+        surface.ellipse(x + 16.0, y + 48.5, 7.0, 7.0, frame.palette.mid.argb(1.0));
         surface.text_aligned(
             &status,
             "Microsoft YaHei UI",
-            12.0,
-            false,
+            13.5,
+            true,
             RectF {
-                X: x + 26.0,
-                Y: y + 36.0,
-                Width: w - 38.0,
-                Height: 18.0,
+                X: x + 29.0,
+                Y: y + 42.0,
+                Width: w - 42.0,
+                Height: 20.0,
             },
-            frame.palette.accent_text.argb(0.98),
+            frame.palette.accent_text.argb(1.0),
             StringAlignmentNear,
         );
 
@@ -871,15 +881,15 @@ impl App {
                 surface.text_aligned(
                     &label,
                     "Microsoft YaHei UI",
-                    11.0,
+                    12.5,
                     false,
                     RectF {
-                        X: x + 14.0,
-                        Y: y + 57.0,
-                        Width: 78.0,
-                        Height: 18.0,
+                        X: x + 16.0,
+                        Y: y + 67.0,
+                        Width: 96.0,
+                        Height: 20.0,
                     },
-                    0xff9aa1ad,
+                    0xffc6cfdc,
                     StringAlignmentNear,
                 );
             }
@@ -887,24 +897,24 @@ impl App {
                 surface.text_aligned(
                     &format!("就寝 {}", self.bedtime_config.format_time()),
                     "Microsoft YaHei UI",
-                    11.0,
+                    12.5,
                     false,
                     RectF {
-                        X: x + 14.0,
-                        Y: y + 57.0,
-                        Width: 78.0,
-                        Height: 18.0,
+                        X: x + 16.0,
+                        Y: y + 67.0,
+                        Width: 96.0,
+                        Height: 20.0,
                     },
-                    0xff9aa1ad,
+                    0xffc6cfdc,
                     StringAlignmentNear,
                 );
             }
             _ => {
                 for dot in 0..3 {
-                    let dx = x + 15.0 + dot as f32 * 9.0;
-                    let dy = y + 63.0;
+                    let dx = x + 16.0 + dot as f32 * 10.0;
+                    let dy = y + 74.0;
                     let lit = self.session.cycle >= dot;
-                    surface.ellipse(dx, dy, 5.0, 5.0, if lit { 0xe8ffffff } else { 0x32ffffff });
+                    surface.ellipse(dx, dy, 6.0, 6.0, if lit { 0xf2ffffff } else { 0x44ffffff });
                 }
                 let mid_label =
                     if self.bedtime.phase.is_winddown() && frame.phase != WorkPhase::Work {
@@ -917,15 +927,15 @@ impl App {
                 surface.text_aligned(
                     &mid_label,
                     "Microsoft YaHei UI",
-                    11.0,
+                    12.5,
                     false,
                     RectF {
-                        X: x + 46.0,
-                        Y: y + 57.0,
-                        Width: 54.0,
-                        Height: 18.0,
+                        X: x + 50.0,
+                        Y: y + 67.0,
+                        Width: 68.0,
+                        Height: 20.0,
                     },
-                    0xff9aa1ad,
+                    0xffc6cfdc,
                     StringAlignmentNear,
                 );
             }
@@ -933,15 +943,15 @@ impl App {
         surface.text_aligned(
             &format!("{} 分", self.session.score),
             "Microsoft YaHei UI",
-            11.0,
+            12.5,
             false,
             RectF {
-                X: x + w - 68.0,
-                Y: y + 57.0,
-                Width: 54.0,
-                Height: 18.0,
+                X: x + w - 76.0,
+                Y: y + 67.0,
+                Width: 60.0,
+                Height: 20.0,
             },
-            0xffc6ccd6,
+            0xffeef2f8,
             StringAlignmentFar,
         );
 

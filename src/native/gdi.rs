@@ -187,6 +187,9 @@ impl Surface {
                 surface.graphics,
                 TextRenderingHintAntiAliasGridFit,
             ))?;
+            // Counteract GDI+ linear-space stroke thinning for light text on dark glass
+            // without introducing ClearType color fringes on layered windows.
+            check_gdip(GdipSetTextContrast(surface.graphics, 0))?;
             check_gdip(GdipScaleWorldTransform(
                 surface.graphics,
                 scale,

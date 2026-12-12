@@ -117,7 +117,7 @@ impl Palette {
         bottom: Rgb::new(0, 132, 214),
         glow: Rgb::new(0, 198, 255),
         meniscus: Rgb::new(204, 247, 255),
-        accent_text: Rgb::new(112, 216, 255),
+        accent_text: Rgb::new(142, 226, 255),
     };
 
     pub const GOLD: Self = Self {
@@ -126,7 +126,7 @@ impl Palette {
         bottom: Rgb::new(230, 166, 0),
         glow: Rgb::new(255, 210, 32),
         meniscus: Rgb::new(255, 250, 210),
-        accent_text: Rgb::new(255, 224, 92),
+        accent_text: Rgb::new(255, 232, 118),
     };
 
     pub const AMBER: Self = Self {
@@ -135,7 +135,7 @@ impl Palette {
         bottom: Rgb::new(224, 96, 10),
         glow: Rgb::new(255, 144, 24),
         meniscus: Rgb::new(255, 238, 190),
-        accent_text: Rgb::new(255, 182, 76),
+        accent_text: Rgb::new(255, 202, 120),
     };
 
     pub const RED: Self = Self {
@@ -144,7 +144,7 @@ impl Palette {
         bottom: Rgb::new(204, 28, 36),
         glow: Rgb::new(255, 58, 48),
         meniscus: Rgb::new(255, 214, 210),
-        accent_text: Rgb::new(255, 112, 104),
+        accent_text: Rgb::new(255, 166, 158),
     };
 
     pub const TWILIGHT: Self = Self {
@@ -153,7 +153,7 @@ impl Palette {
         bottom: Rgb::new(72, 48, 174),
         glow: Rgb::new(138, 106, 255),
         meniscus: Rgb::new(238, 228, 255),
-        accent_text: Rgb::new(196, 174, 255),
+        accent_text: Rgb::new(212, 194, 255),
     };
 
     pub const MIDNIGHT: Self = Self {
@@ -162,7 +162,7 @@ impl Palette {
         bottom: Rgb::new(88, 32, 142),
         glow: Rgb::new(178, 86, 232),
         meniscus: Rgb::new(248, 224, 255),
-        accent_text: Rgb::new(218, 156, 255),
+        accent_text: Rgb::new(230, 184, 255),
     };
 
     pub const AWAY: Self = Self {
@@ -171,7 +171,7 @@ impl Palette {
         bottom: Rgb::new(68, 86, 112),
         glow: Rgb::new(126, 152, 184),
         meniscus: Rgb::new(208, 222, 238),
-        accent_text: Rgb::new(168, 188, 212),
+        accent_text: Rgb::new(191, 208, 228),
     };
 
     pub fn for_tone(index: usize) -> Self {
